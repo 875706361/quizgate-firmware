@@ -1,0 +1,283 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>小管家 · 上网时间</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🛡️</text></svg>">
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark">🛡️</div>
+      <div class="brand-text">
+        <strong>小管家</strong>
+        <span>上网时间 · 答题解锁</span>
+      </div>
+    </div>
+
+    <nav class="nav">
+      <a class="nav-item active" data-view="overview">
+        <svg viewBox="0 0 24 24"><path d="M4 13h6V4H4v9Zm0 7h6v-5H4v5Zm10 0h6v-9h-6v9Zm0-16v5h6V4h-6Z"/></svg>
+        <span>总览</span>
+      </a>
+      <a class="nav-item" data-view="bank">
+        <svg viewBox="0 0 24 24"><path d="M12 3 2 8l10 5 10-5-10-5Zm-7 9.2V17l7 3.5 7-3.5v-4.8l-7 3.5-7-3.5Z"/></svg>
+        <span>题库</span>
+      </a>
+      <a class="nav-item" data-view="logs">
+        <svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6V2Zm8 1.5V8h4.5L14 3.5ZM8 12h8v2H8v-2Zm0 4h8v2H8v-2Z"/></svg>
+        <span>记录</span>
+      </a>
+      <a class="nav-item" data-view="settings">
+        <svg viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9.4 4c0 .5-.05 1-.13 1.47l2.06 1.6-2 3.46-2.44-.98a8.9 8.9 0 0 1-2.54 1.47L16 21.5h-4l-.35-2.48a8.9 8.9 0 0 1-2.54-1.47l-2.44.98-2-3.46 2.06-1.6a9.3 9.3 0 0 1 0-2.94L.67 8.93l2-3.46 2.44.98A8.9 8.9 0 0 1 7.65 4.98L8 2.5h4l.35 2.48c.9.34 1.76.84 2.54 1.47l2.44-.98 2 3.46-2.06 1.6c.08.47.13.97.13 1.47Z"/></svg>
+        <span>设置</span>
+      </a>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="router-chip">
+        <span class="dot" id="router-dot"></span>
+        <div>
+          <strong id="router-name">OpenWrt 路由器</strong>
+          <span id="router-ver">QuizGate v1.0</span>
+        </div>
+      </div>
+      <p class="hint">断网由路由器 nftables 执行，<br>孩子换 App 也绕不过去。</p>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div>
+        <h1 id="page-title">总览</h1>
+        <p id="page-sub">刷手机可以，但每过一段时间要做几道小题目</p>
+      </div>
+      <div class="topbar-right">
+        <div class="pill" id="today-pill"><span class="pulse"></span> 管控运行中</div>
+        <label class="switch" title="总开关">
+          <input type="checkbox" id="global-switch" checked>
+          <span></span>
+        </label>
+      </div>
+    </header>
+
+    <!-- 总览 -->
+    <section class="view" id="view-overview">
+      <div class="warn-bar hidden" id="nft-warn">
+        <span>⚠️ 路由器还没装好 nftables，断网不会生效。</span>
+        <button class="btn tiny" id="warn-repair">自动安装依赖</button>
+      </div>
+      <div class="stats">
+        <div class="stat">
+          <div class="stat-icon indigo">📱</div>
+          <div>
+            <span class="stat-label">管控中的设备</span>
+            <strong id="stat-managed">0</strong>
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat-icon mint">⏱️</div>
+          <div>
+            <span class="stat-label">正在使用</span>
+            <strong id="stat-active">0</strong>
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat-icon amber">🧩</div>
+          <div>
+            <span class="stat-label">等待答题</span>
+            <strong id="stat-locked">0</strong>
+          </div>
+        </div>
+        <div class="stat">
+          <div class="stat-icon rose">🏆</div>
+          <div>
+            <span class="stat-label">累计答对</span>
+            <strong id="stat-passed">0</strong>
+          </div>
+        </div>
+      </div>
+
+      <div class="section-head">
+        <h2>家里的设备</h2>
+        <div class="legend">
+          <span><i class="led green"></i>使用中</span>
+          <span><i class="led red"></i>已断网</span>
+          <span><i class="led grey"></i>未设置</span>
+        </div>
+      </div>
+
+      <div class="device-grid" id="device-grid"></div>
+
+      <div class="tip-card">
+        <div class="tip-emoji">💡</div>
+        <div>
+          <strong>怎么用？</strong>
+          <p>点任意设备的「设置题目并推送」，先选使用时长，再亲手挑几道幼儿园或小学题目，确认后立即推送到这台设备。孩子用满时长后手机会自动弹出答题页，全部答对才会恢复上网。</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- 题库 -->
+    <section class="view" id="view-bank" hidden>
+      <div class="section-head">
+        <h2>题目库</h2>
+        <button class="btn ghost" id="bank-regen">换一批</button>
+      </div>
+      <div class="level-tabs" id="bank-levels"></div>
+      <div class="filter-row" id="bank-filters"></div>
+      <div class="bank-grid" id="bank-grid"></div>
+    </section>
+
+    <!-- 记录 -->
+    <section class="view" id="view-logs" hidden>
+      <div class="section-head">
+        <h2>最近记录</h2>
+        <span class="muted small">最新 200 条</span>
+      </div>
+      <div class="log-list" id="log-list"></div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="view" id="view-settings" hidden>
+      <div class="settings-card">
+        <h2>全局设置</h2>
+        <div class="field">
+          <div>
+            <label>开启管控</label>
+            <p class="muted small">关闭后所有设备立即恢复上网，计时暂停。</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="set-enabled">
+            <span></span>
+          </label>
+        </div>
+        <div class="field">
+          <div>
+            <label>LAN 网桥</label>
+            <p class="muted small">设备识别和流量统计使用的接口，一般是 br-lan。</p>
+          </div>
+          <input class="input" id="set-lan" value="br-lan">
+        </div>
+        <div class="field">
+          <div>
+            <label>默认时长（分钟）</label>
+            <p class="muted small">新建规则时预选的使用时长。</p>
+          </div>
+          <input class="input narrow" id="set-minutes" type="number" min="1" max="480" value="30">
+        </div>
+        <div class="field">
+          <div>
+            <label>每天 0 点清零计时</label>
+            <p class="muted small">开启后，第二天所有设备重新拥有完整时长。</p>
+          </div>
+          <label class="switch">
+            <input type="checkbox" id="set-reset">
+            <span></span>
+          </label>
+        </div>
+        <div class="settings-foot">
+          <button class="btn primary" id="save-settings">保存设置</button>
+          <span class="muted small" id="save-hint"></span>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <h2>运行环境</h2>
+        <div class="field">
+          <div>
+            <label>断网依赖 nftables</label>
+            <p class="muted small">缺失时无法断网。点右侧按钮会自动执行 opkg 安装并重新下发规则。</p>
+          </div>
+          <div class="env-right">
+            <span class="env-pill" id="env-nft">检测中</span>
+            <button class="btn tiny ghost" id="repair-nft">自动安装</button>
+          </div>
+        </div>
+        <p class="muted small" id="env-note">安装包已声明 nftables / kmod-nft-nat 依赖，装包时会自动拉取；离线安装时可点上方按钮重试。</p>
+      </div>
+
+      <div class="settings-card">
+        <h2>在 OpenWrt 上安装</h2>
+        <pre class="code">opkg install quizgate_1.0.0_mipsel_24kc.ipk   # 依赖会自动装
+uci set quizgate.main.enabled='1'
+/etc/init.d/quizgate enable &amp;&amp; /etc/init.d/quizgate start
+# 家长页面： http://192.168.1.1:8080/</pre>
+        <p class="muted small">答题页由同一进程提供，防火墙会把被锁设备的 80 端口劫持到该页面。</p>
+      </div>
+    </section>
+  </main>
+</div>
+
+<!-- 抽屉：设置 + 选题 + 推送 -->
+<div class="backdrop" id="backdrop"></div>
+<aside class="drawer" id="drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div>
+      <span class="eyebrow">推送答题规则</span>
+      <h2 id="drawer-device">设备</h2>
+    </div>
+    <button class="icon-btn" id="drawer-close">✕</button>
+  </div>
+
+  <div class="drawer-body">
+    <section class="step">
+      <div class="step-title"><span class="step-no">1</span> 刷多久之后要做题</div>
+      <div class="chips" id="minute-chips">
+        <button class="chip" data-min="10">10 分钟</button>
+        <button class="chip" data-min="15">15 分钟</button>
+        <button class="chip" data-min="20">20 分钟</button>
+        <button class="chip active" data-min="30">30 分钟</button>
+        <button class="chip" data-min="45">45 分钟</button>
+        <button class="chip" data-min="60">60 分钟</button>
+        <button class="chip" data-min="custom">自定义</button>
+      </div>
+      <div class="custom-min hidden" id="custom-min-wrap">
+        <input type="range" id="min-range" min="5" max="180" step="5" value="30">
+        <div class="range-val"><strong id="min-val">30</strong> 分钟</div>
+      </div>
+      <p class="step-note" id="minute-note">孩子每使用 30 分钟，就被断网并要求答题。</p>
+    </section>
+
+    <section class="step">
+      <div class="step-title"><span class="step-no">2</span> 先挑题目（孩子看到的就是这些）</div>
+      <div class="level-tabs" id="pick-levels"></div>
+      <div class="type-row" id="type-row"></div>
+      <div class="bank-toolbar">
+        <span class="muted small" id="bank-count">已选 0 题</span>
+        <button class="btn tiny ghost" id="reroll">换一批</button>
+      </div>
+      <div class="pick-grid" id="pick-grid"></div>
+    </section>
+
+    <section class="step">
+      <div class="step-title"><span class="step-no">3</span> 确认推送
+        <button class="btn tiny ghost" id="preview-kid" style="margin-left:auto">👀 预览手机上效果</button>
+      </div>
+      <div class="summary" id="summary"></div>
+    </section>
+  </div>
+
+  <div class="drawer-foot">
+    <button class="btn ghost" id="drawer-cancel">取消</button>
+    <button class="btn primary" id="push-btn">推送到设备</button>
+  </div>
+</aside>
+
+<!-- 手机预览 -->
+<div class="modal" id="phone-modal">
+  <div class="phone">
+    <div class="phone-notch"></div>
+    <iframe id="phone-frame" src="about:blank" title="设备预览"></iframe>
+  </div>
+  <button class="icon-btn modal-close" id="phone-close">✕</button>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<title>做几道小题，就能继续玩</title>
+<style>
+  :root{
+    --ink:#172554; --brand:#4f46e5; --mint:#10b981; --rose:#f43f5e;
+    --card:#ffffff;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{height:100%;margin:0}
+  body{
+    font:16px/1.5 -apple-system,BlinkMacSystemFont,"PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",system-ui,sans-serif;
+    color:var(--ink); display:flex; align-items:center; justify-content:center; padding:18px;
+    background:
+      radial-gradient(520px 380px at 12% 8%, #dbeafe 0%, transparent 62%),
+      radial-gradient(460px 360px at 92% 12%, #fce7f3 0%, transparent 60%),
+      radial-gradient(560px 420px at 50% 108%, #d1fae5 0%, transparent 60%),
+      #f7fbff;
+    overflow:hidden;
+  }
+  .blob{position:fixed;border-radius:50%;filter:blur(2px);opacity:.55;pointer-events:none;animation:float 9s ease-in-out infinite}
+  .b1{width:88px;height:88px;background:#c7d2fe;top:9%;left:6%}
+  .b2{width:56px;height:56px;background:#fbcfe8;top:20%;right:9%;animation-delay:-2s}
+  .b3{width:40px;height:40px;background:#a7f3d0;bottom:14%;left:10%;animation-delay:-4s}
+  @keyframes float{50%{transform:translateY(-16px) rotate(8deg)}}
+
+  .app{position:relative;width:100%;max-width:430px;z-index:2}
+  .card{
+    background:var(--card); border-radius:28px; padding:34px 24px 28px;
+    box-shadow:0 24px 60px -24px rgba(30,64,175,.35), 0 2px 6px rgba(15,23,42,.04);
+    border:1px solid rgba(255,255,255,.9);
+  }
+  .top{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+  .mascot{width:44px;height:44px;border-radius:14px;display:grid;place-items:center;font-size:24px;background:linear-gradient(145deg,#eef2ff,#e0e7ff)}
+  .top small{display:block;font-size:11.5px;color:#818cf8;font-weight:700;letter-spacing:.08em;text-transform:uppercase}
+  .top strong{font-size:13.5px;color:#475569;font-weight:600}
+  .badge-time{margin-left:auto;background:#ffe4e6;color:#be123c;font-size:11.5px;font-weight:700;padding:6px 11px;border-radius:999px}
+
+  h1{font-size:23px;line-height:1.35;letter-spacing:-.4px;margin:0 0 6px}
+  .sub{color:#64748b;font-size:13.5px;margin:0 0 18px;text-wrap:pretty}
+  .sub b{color:#4f46e5}
+
+  .dots{display:flex;gap:6px;margin-bottom:18px}
+  .dots i{height:6px;border-radius:99px;background:#e2e8f0;flex:1;transition:.25s}
+  .dots i.done{background:#a5b4fc}
+  .dots i.now{background:#4f46e5}
+
+  .qtag{display:inline-block;font-size:11.5px;font-weight:700;color:#4f46e5;background:#eef2ff;padding:5px 10px;border-radius:8px;margin-bottom:12px}
+  .visual{font-size:34px;line-height:1.35;letter-spacing:2px;text-align:center;white-space:pre-line;margin:2px 0 14px;word-break:break-word;min-height:0}
+  .visual:empty{display:none}
+  .prompt{font-size:21px;font-weight:700;line-height:1.45;margin:0 0 18px;letter-spacing:-.2px}
+
+  .opts{display:grid;gap:11px}
+  .opts.cols-2{grid-template-columns:1fr 1fr}
+  .opts.cols-3{grid-template-columns:repeat(3,1fr)}
+  .opts.cols-3 .opt{font-size:26px}
+  .opts.cols-2 .opt{font-size:28px}
+  .opt{
+    position:relative; border:2px solid #cdd6e6; background:linear-gradient(180deg,#fdfefe,#f2f6fc); border-radius:18px;
+    box-shadow:0 4px 0 #dde5f1; min-height:84px; font-size:30px; font-weight:700; color:#1e293b; display:grid; place-items:center;
+    transition:transform .12s, border-color .15s, background .15s; padding:8px;
+  }
+  .opt:active{transform:translateY(2px) scale(.99);box-shadow:0 1px 0 #e6ebf5}
+  .opt.wrong{border-color:#fda4af;background:#fff1f2;animation:shake .32s}
+  .opt.right{border-color:#34d399;background:#ecfdf5;color:#047857}
+  @keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
+  .opt .num{font-size:30px}
+  .hint{
+    margin-top:16px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:13px;
+    padding:10px 13px;border-radius:12px;display:none;
+  }
+  .hint.on{display:block}
+  .foot{margin-top:18px;font-size:12px;color:#8b96a8;text-align:center;line-height:1.6}
+
+  /* 完成页 */
+  .done{text-align:center;padding:10px 0 4px}
+  .done .big{font-size:64px;line-height:1;margin-bottom:10px;animation:pop .5s cubic-bezier(.2,1.6,.4,1)}
+  @keyframes pop{0%{transform:scale(.4);opacity:0}100%{transform:scale(1);opacity:1}}
+  .done h1{font-size:24px}
+  .done .sub{font-size:14px;margin-bottom:18px}
+  .timer-pill{display:inline-flex;align-items:baseline;gap:6px;background:#ecfdf5;color:#047857;border:1px solid #a7f3d0;padding:10px 18px;border-radius:14px;font-weight:700;margin-bottom:20px}
+  .timer-pill b{font-size:26px;letter-spacing:-.5px}
+  .btn-play{
+    width:100%;border:0;border-radius:16px;padding:16px;font-size:16px;font-weight:700;color:#fff;
+    background:linear-gradient(135deg,#4f46e5,#7c3aed);box-shadow:0 14px 26px -12px rgba(79,70,229,.8);
+  }
+  .btn-play:active{transform:scale(.98)}
+
+  .state-ok{text-align:center;padding:14px 0 6px}
+  .state-ok .big{font-size:60px;margin-bottom:8px}
+  .state-ok p{color:#64748b;font-size:14px}
+  .remain{margin:18px auto 0;display:inline-flex;gap:8px;align-items:baseline;background:#eef2ff;border:1px solid #c7d2fe;color:#4338ca;padding:11px 20px;border-radius:14px;font-weight:700}
+  .remain b{font-size:24px}
+
+  .loading{text-align:center;padding:30px 0}
+  .spinner{width:34px;height:34px;border-radius:50%;border:3px solid #e0e7ff;border-top-color:#4f46e5;margin:0 auto 14px;animation:spin .8s linear infinite}
+  @keyframes spin{to{transform:rotate(360deg)}}
+
+  .preview-tag{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.78);color:#fff;font-size:11px;padding:6px 12px;border-radius:999px;z-index:9}
+  @media (max-height:700px){ .card{padding:20px 18px} .visual{font-size:26px} .opt{min-height:66px} }
+</style>
+</head>
+<body>
+<div class="blob b1"></div><div class="blob b2"></div><div class="blob b3"></div>
+<div class="preview-tag" id="preview-tag" hidden>预览 · 孩子手机上看到的样子</div>
+
+<div class="app">
+  <div class="card" id="card">
+    <div class="loading"><div class="spinner"></div><p class="muted">正在打开小题目…</p></div>
+  </div>
+</div>
+
+<script src="/kid.js"></script>
+</body>
+</html>

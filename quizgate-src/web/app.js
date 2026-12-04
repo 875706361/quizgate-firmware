@@ -1,0 +1,534 @@
+/* QuizGate 家长端 */
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s = "") => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const state = {
+  devices: [], config: {}, logs: [],
+  view: "overview",
+  drawerMac: null,
+  minutes: 30,
+  level: "k",
+  typesByLevel: { k: new Set(), p: new Set() },
+  prefsLoaded: false,
+  selected: [],
+  pool: [],
+  busy: false,
+};
+
+const LEVELS = {
+  k: {
+    name: "幼儿园", icon: "🧸", desc: "数一数、10 以内加减、比多少、认图形、找规律",
+    types: { count: ["数一数", "🔢"], add: ["10以内加法", "➕"], sub: ["10以内减法", "➖"], compare: ["比多少", "⚖️"], shape: ["认图形", "🔺"], pattern: ["找规律", "🔁"] },
+  },
+  p: {
+    name: "小学", icon: "🎒", desc: "20 以内加减、乘法口诀、表内除法、比大小、应用题、数列规律",
+    types: { add20: ["20以内加减", "➕"], mul: ["乘法口诀", "✖️"], div: ["表内除法", "➗"], cmp2: ["比大小", "⚖️"], word: ["应用题", "📖"], seq: ["数列规律", "🔢"] },
+  },
+};
+const typeLabel = t => (LEVELS.k.types[t] || LEVELS.p.types[t] || [t])[0];
+const typeEmoji = t => (LEVELS.k.types[t] || LEVELS.p.types[t] || ["", "🧩"])[1];
+const levelName = l => (LEVELS[l] || LEVELS.k).name;
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "请求失败");
+  return data;
+}
+
+function toast(msg, ms = 2600) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.classList.add("on");
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => el.classList.remove("on"), ms);
+}
+
+function fmtClock(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+function fmtMin(sec) {
+  const m = Math.round(sec / 60);
+  if (m >= 60) return `${Math.floor(m / 60)} 小时 ${m % 60 ? (m % 60) + " 分" : ""}`.trim();
+  return `${m} 分钟`;
+}
+function timeAgo(iso) {
+  const d = new Date(iso), diff = (Date.now() - d.getTime()) / 1000;
+  if (diff < 60) return "刚刚";
+  if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
+  return d.toLocaleDateString("zh-CN");
+}
+function avatarFor(host = "") {
+  if (/ipad|平板|pad/i.test(host)) return "📱";
+  if (/学习机|读书|小度|家教/i.test(host)) return "📚";
+  if (/tv|电视|盒子/i.test(host)) return "📺";
+  if (/mac|book|电脑|pc/i.test(host)) return "💻";
+  if (/watch|手表/i.test(host)) return "⌚";
+  return "📱";
+}
+
+/* ---------------- 视图切换 ---------------- */
+const VIEW_META = {
+  overview: ["总览", "刷手机可以，但每过一段时间要做几道小题目"],
+  bank: ["题库", "幼儿园 / 小学两种难度，选过就会记住"],
+  logs: ["记录", "每一次断网、答题、解锁都会留痕"],
+  settings: ["设置", "全局开关、识别接口和每日重置"],
+};
+
+function switchView(v) {
+  state.view = v;
+  $$(".nav-item").forEach(n => n.classList.toggle("active", n.dataset.view === v));
+  $$(".view").forEach(s => s.hidden = s.id !== "view-" + v);
+  const [t, s] = VIEW_META[v] || VIEW_META.overview;
+  $("#page-title").textContent = t;
+  $("#page-sub").textContent = s;
+  if (v === "bank" && !state.pool.length) loadBank();
+  if (v === "settings") { fillSettings(); renderEnv(); }
+}
+
+/* ---------------- 数据 ---------------- */
+async function refresh() {
+  try {
+    const data = await api("/api/state");
+    state.devices = data.devices || [];
+    state.config = data.config || {};
+    state.logs = data.logs || [];
+    if (!state.prefsLoaded) { state.prefsLoaded = true; loadPrefs(); }
+    state.nftOk = !!data.nftAvailable;
+    renderStats();
+    renderDevices();
+    renderLogs();
+    renderEnv();
+    $("#global-switch").checked = !!state.config.enabled;
+    $("#router-ver").textContent = "QuizGate v" + (data.version || "1.0.0");
+    $("#today-pill").innerHTML = state.config.enabled
+      ? '<span class="pulse"></span> 管控运行中'
+      : '<span class="pulse" style="background:#98a2b3;box-shadow:none"></span> 管控已关闭';
+  } catch (e) {
+    toast("读取状态失败：" + e.message);
+  }
+}
+
+function renderEnv() {
+  const ok = state.nftOk !== false;
+  const warn = $("#nft-warn");
+  if (warn) warn.classList.toggle("hidden", ok);
+  const pill = $("#env-nft");
+  if (pill) {
+    pill.textContent = ok ? "✔ 正常" : "✘ 缺失";
+    pill.classList.toggle("bad", !ok);
+  }
+}
+
+async function repairNft() {
+  toast("正在安装依赖，请稍候…", 4000);
+  try {
+    const r = await api("/api/repair", { method: "POST", body: "{}" });
+    toast(r.ok ? "依赖已就绪，规则已重新下发" : "安装失败，请检查路由器能否联网", 4200);
+    await refresh();
+  } catch (e) { toast(e.message); }
+}
+
+function renderStats() {
+  const managed = state.devices.filter(d => d.status !== "free");
+  const active = state.devices.filter(d => d.status === "running" && d.online);
+  const locked = state.devices.filter(d => d.blocked);
+  const passed = state.devices.reduce((a, d) => a + (d.passed || 0), 0);
+  $("#stat-managed").textContent = managed.length;
+  $("#stat-active").textContent = active.length;
+  $("#stat-locked").textContent = locked.length;
+  $("#stat-passed").textContent = passed;
+}
+
+function ringSVG(pct, locked) {
+  const r = 44, c = 2 * Math.PI * r;
+  const off = c * (1 - Math.min(1, Math.max(0, pct)));
+  return `<div class="ring">
+    <svg width="100" height="100" viewBox="0 0 100 100">
+      <defs><linearGradient id="ringGrad" x1="0" y1="0" x2="1" y2="1">
+        <stop offset="0" stop-color="${locked ? "#fb7185" : "#6d5ef0"}"/>
+        <stop offset="1" stop-color="${locked ? "#f43f5e" : "#9b8cff"}"/>
+      </linearGradient></defs>
+      <circle class="track" cx="50" cy="50" r="${r}" fill="none" stroke-width="9"/>
+      <circle class="bar" cx="50" cy="50" r="${r}" fill="none" stroke-width="9"
+        stroke-dasharray="${c.toFixed(1)}" stroke-dashoffset="${off.toFixed(1)}"/>
+    </svg>
+  </div>`;
+}
+
+function renderDevices() {
+  const grid = $("#device-grid");
+  if (!state.devices.length) {
+    grid.innerHTML = `<div class="tip-card"><div class="tip-emoji">🔌</div><div><strong>还没有发现设备</strong><p>请确认路由器 DHCP 租约可读，或稍等十几秒，连上 Wi-Fi 的手机/平板会自动出现在这里。</p></div></div>`;
+    return;
+  }
+  grid.innerHTML = state.devices.map(d => {
+    const managed = d.status !== "free";
+    const pct = d.budgetSec ? d.usedSec / d.budgetSec : 0;
+    const locked = d.blocked;
+    const remainMin = Math.ceil(d.remainingSec / 60);
+    const ring = managed
+      ? `${ringSVG(pct, locked)}
+         <div class="ring-label">
+           <strong>${locked ? "答题" : remainMin}</strong>
+           <span>${locked ? "后解锁" : "分钟后锁屏"}</span>
+         </div>`
+      : `<div class="ring free-tile">🔓</div>`;
+    return `<article class="device ${locked ? "locked" : ""} ${d.online ? "" : "off"}">
+      <div class="device-top">
+        <div class="avatar">${avatarFor(d.host)}</div>
+        <div>
+          <div class="device-name">${esc(d.host || "未知设备")}</div>
+          <div class="device-ip">${esc(d.ip)} · ${esc(d.mac)}</div>
+        </div>
+        <span class="chip-status ${d.status}">${esc(d.statusText)}</span>
+      </div>
+      <div class="device-body">
+        <div class="ring-wrap">${ring}</div>
+        <div class="device-facts">
+          ${managed ? `
+            <div class="fact"><span class="k">已用</span><span>${fmtMin(d.usedSec)} / ${d.minutes} 分钟</span></div>
+            <div class="fact"><span class="k">规则</span><span>${levelName(d.level)} · 每 ${d.minutes} 分钟答 ${d.questions} 题</span></div>
+            <div class="fact"><span class="k">通过</span><span>${d.passed} 次答题 · 第 ${d.round} 轮</span></div>
+          ` : `
+            <div class="fact"><span class="k">状态</span><b>自由上网</b></div>
+            <div class="fact muted">还没有设置时间规则，点下面的按钮开始管控。</div>
+          `}
+        </div>
+      </div>
+      ${managed ? `<div class="bar-track"><div class="bar-fill" style="width:${Math.min(100, pct * 100).toFixed(1)}%"></div></div>` : ""}
+      <div class="device-actions">
+        <button class="btn ${locked ? "ghost" : "primary"}" data-act="push" data-mac="${d.mac}">${managed ? "修改规则" : "设置题目并推送"}</button>
+        ${managed ? `<button class="btn ghost" data-act="unlock" data-mac="${d.mac}">临时解锁</button>` : ""}
+        ${managed && !locked ? `<button class="btn ghost" data-act="lock" data-mac="${d.mac}">立即断网</button>` : ""}
+        ${locked ? `<button class="btn danger" data-act="reset" data-mac="${d.mac}">取消管控</button>` : ""}
+      </div>
+    </article>`;
+  }).join("");
+
+  $$("[data-act]", grid).forEach(btn => btn.addEventListener("click", async () => {
+    const mac = btn.dataset.mac, act = btn.dataset.act;
+    if (act === "push") return openDrawer(mac);
+    if (act === "unlock") {
+      const d = state.devices.find(x => x.mac === mac);
+      if (!confirm(`临时放行「${d.host}」15 分钟？期间不计时，到期自动恢复管控。`)) return;
+      await act_(mac, "unlock", { minutes: 15 });
+      toast("已临时放行 15 分钟");
+    }
+    if (act === "lock") {
+      const d = state.devices.find(x => x.mac === mac);
+      if (!confirm(`立即断开「${d.host}」的网络？孩子需要答对题目才能恢复。`)) return;
+      await act_(mac, "lock", {});
+      toast("已断网，等待孩子答题");
+    }
+    if (act === "reset") {
+      const d = state.devices.find(x => x.mac === mac);
+      if (!confirm(`取消对「${d.host}」的管控？之后不再限制时间。`)) return;
+      await act_(mac, "reset", {});
+      toast("已取消这台设备的管控");
+    }
+  }));
+}
+
+async function act_(mac, action, body) {
+  try {
+    await api(`/api/device/${encodeURIComponent(mac)}/${action}`, { method: "POST", body: JSON.stringify(body || {}) });
+    await refresh();
+  } catch (e) { toast(e.message); }
+}
+
+/* ---------------- 日志 ---------------- */
+function renderLogs() {
+  const list = $("#log-list");
+  if (!state.logs.length) {
+    list.innerHTML = `<div class="log"><span class="time">—</span><span class="mark"></span><span class="txt">还没有记录</span></div>`;
+    return;
+  }
+  list.innerHTML = state.logs.map(l => {
+    const d = new Date(l.at);
+    const t = `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+    return `<div class="log ${esc(l.kind)}"><span class="time">${t}</span><span class="mark"></span><span class="txt">${esc(l.text)}</span></div>`;
+  }).join("");
+}
+
+/* ---------------- 题库 ---------------- */
+function loadPrefs() {
+  const cfg = state.config || {};
+  state.level = cfg.level === "p" ? "p" : "k";
+  state.typesByLevel = {};
+  for (const l of Object.keys(LEVELS)) {
+    const all = Object.keys(LEVELS[l].types);
+    const saved = (cfg.types || {})[l];
+    const keep = Array.isArray(saved) && saved.length ? saved.filter(t => all.includes(t)) : all;
+    state.typesByLevel[l] = new Set(keep.length ? keep : all);
+  }
+}
+
+let prefTimer;
+function savePrefs() {
+  clearTimeout(prefTimer);
+  prefTimer = setTimeout(async () => {
+    try {
+      const types = {};
+      for (const l of Object.keys(LEVELS)) types[l] = [...state.typesByLevel[l]];
+      await api("/api/config", { method: "POST", body: JSON.stringify({ ...state.config, level: state.level, types }) });
+      state.config.level = state.level;
+      state.config.types = types;
+    } catch (e) { /* 记忆失败不影响使用 */ }
+  }, 400);
+}
+
+function curTypes() { return state.typesByLevel[state.level]; }
+
+function levelTabsHTML(target) {
+  return Object.keys(LEVELS).map(l =>
+    `<button class="level-tab ${state.level === l ? "on" : ""}" data-level="${l}">${LEVELS[l].icon} ${LEVELS[l].name}</button>`
+  ).join("");
+}
+
+async function loadBank() {
+  const types = [...curTypes()].join(",");
+  const data = await api(`/api/bank?level=${state.level}&types=${types}&count=9`);
+  state.pool = data.questions || [];
+  renderBank();
+  renderPickGrid();
+}
+
+function renderBank() {
+  $("#bank-levels").innerHTML = levelTabsHTML() + `<span class="level-desc">${esc(LEVELS[state.level].desc)}</span>`;
+  $$("#bank-levels .level-tab").forEach(b => b.addEventListener("click", () => switchLevel(b.dataset.level, false)));
+
+  $("#bank-filters").innerHTML = Object.keys(LEVELS[state.level].types).map(t =>
+    `<button class="type-chip ${curTypes().has(t) ? "on" : ""}" data-type="${t}">${typeEmoji(t)} ${typeLabel(t)}</button>`
+  ).join("");
+  $$("#bank-filters .type-chip").forEach(b => b.addEventListener("click", () => toggleType(b.dataset.type)));
+
+  $("#bank-grid").innerHTML = state.pool.map(q => `
+    <div class="bank-card">
+      <span class="tag">${typeEmoji(q.type)} ${esc(typeLabel(q.type))}</span>
+      ${q.visual ? `<div class="vis">${esc(q.visual)}</div>` : ""}
+      <div class="q">${esc(q.prompt)}</div>
+      <div class="opts">${q.options.map(o => `<span class="opt ${o === q.answer ? "right" : ""}">${esc(o)}</span>`).join("")}</div>
+    </div>`).join("");
+}
+
+function toggleType(t) {
+  const set = curTypes();
+  if (set.has(t)) { if (set.size > 1) set.delete(t); }
+  else set.add(t);
+  savePrefs();
+  renderBank();
+  renderTypeRow();
+  loadBank();
+}
+
+function switchLevel(l, fromDrawer) {
+  if (state.level === l) return;
+  state.level = l;
+  savePrefs();
+  if (fromDrawer) {
+    state.selected = [];
+    toast(`已切换到${LEVELS[l].name}题目，之前选的题已清空`);
+    renderSummary();
+    updateMinuteNote();
+  }
+  renderTypeRow();
+  loadBank();
+}
+
+/* ---------------- 抽屉 ---------------- */
+function openDrawer(mac) {
+  const d = state.devices.find(x => x.mac === mac);
+  if (!d) return;
+  state.drawerMac = mac;
+  state.minutes = d.minutes || state.config.defaultMinutes || 30;
+  state.level = d.level === "p" ? "p" : (state.config.level === "p" ? "p" : "k");
+  state.selected = [];
+  $("#drawer-device").textContent = d.host || d.ip;
+
+  $$("#minute-chips .chip").forEach(c => c.classList.toggle("active", Number(c.dataset.min) === state.minutes));
+  $("#min-val").textContent = state.minutes;
+  $("#min-range").value = state.minutes;
+  $("#custom-min-wrap").classList.toggle("hidden", !$$("#minute-chips .chip").some(c => c.classList.contains("active") && c.dataset.min === "custom"));
+  updateMinuteNote();
+
+  renderTypeRow();
+  loadBank();
+  renderSummary();
+  $("#backdrop").classList.add("on");
+  $("#drawer").classList.add("on");
+  $("#drawer").setAttribute("aria-hidden", "false");
+}
+
+function closeDrawer() {
+  $("#backdrop").classList.remove("on");
+  $("#drawer").classList.remove("on");
+  $("#drawer").setAttribute("aria-hidden", "true");
+  state.drawerMac = null;
+}
+
+function updateMinuteNote() {
+  const n = state.selected.length;
+  $("#minute-note").textContent = n
+    ? `孩子每使用 ${state.minutes} 分钟，就被断网并要求答对 ${n} 道${LEVELS[state.level].name}题目；答完自动恢复，重新计时。`
+    : `孩子每使用 ${state.minutes} 分钟，就会被断网；下面挑的题目会出现在他手机上。`;
+}
+
+function renderTypeRow() {
+  $("#pick-levels").innerHTML = levelTabsHTML();
+  $$("#pick-levels .level-tab").forEach(b => b.addEventListener("click", () => switchLevel(b.dataset.level, true)));
+
+  $("#type-row").innerHTML = Object.keys(LEVELS[state.level].types).map(t =>
+    `<button class="type-chip ${curTypes().has(t) ? "on" : ""}" data-type="${t}">${typeLabel(t)}</button>`
+  ).join("");
+  $$("#type-row .type-chip").forEach(b => b.addEventListener("click", () => toggleType(b.dataset.type)));
+}
+
+function questionCard(q, checked) {
+  return `<div class="pick ${checked ? "on" : ""}" data-id="${q.id}">
+    <span class="check">${checked ? "✓" : ""}</span>
+    <span class="tag">${esc(typeLabel(q.type))}</span>
+    ${q.visual ? `<span class="vis">${esc(q.visual)}</span>` : ""}
+    <span class="q">${esc(q.prompt)}</span>
+  </div>`;
+}
+
+function renderPickGrid() {
+  const selectedIds = new Set(state.selected.map(q => q.id));
+  const pool = state.pool.filter(q => !selectedIds.has(q.id));
+  const show = [...state.selected, ...pool].slice(0, 6);
+  $("#pick-grid").innerHTML = show.map(q => questionCard(q, selectedIds.has(q.id))).join("");
+  $("#bank-count").textContent = `已选 ${state.selected.length} 题 · ${LEVELS[state.level].name}`;
+  $$("#pick-grid .pick").forEach(card => card.addEventListener("click", () => {
+    const q = show.find(x => x.id === card.dataset.id);
+    if (!q) return;
+    const i = state.selected.findIndex(x => x.id === q.id);
+    if (i >= 0) state.selected.splice(i, 1);
+    else if (state.selected.length >= 6) return toast("最多选 6 道题，够孩子做两分钟啦");
+    else state.selected.push(q);
+    renderPickGrid();
+    renderSummary();
+    updateMinuteNote();
+  }));
+}
+
+function renderSummary() {
+  const d = state.devices.find(x => x.mac === state.drawerMac);
+  $("#summary").innerHTML = `
+    <div class="row"><span>设备</span><b>${esc(d ? d.host : "")}</b></div>
+    <div class="row"><span>每次可用时长</span><b>${state.minutes} 分钟</b></div>
+    <div class="row"><span>题目难度</span><b>${LEVELS[state.level].icon} ${LEVELS[state.level].name}</b></div>
+    <div class="row"><span>题目数量</span><b>${state.selected.length} 道（全部答对才解锁）</b></div>
+    <div class="row"><span>作答方式</span><b>设备自动弹出答题页</b></div>`;
+  $("#push-btn").textContent = state.selected.length
+    ? `推送到设备 · ${state.minutes} 分钟 / ${state.selected.length} 题`
+    : "请先选择题目";
+  $("#push-btn").disabled = state.selected.length === 0 || state.busy;
+}
+
+async function doPush() {
+  if (!state.selected.length) return toast("先挑几道题目吧");
+  state.busy = true; renderSummary();
+  try {
+    const res = await api("/api/push", {
+      method: "POST",
+      body: JSON.stringify({ mac: state.drawerMac, minutes: state.minutes, questions: state.selected }),
+    });
+    const host = res.device?.host || "设备";
+    savePrefs();
+    toast(`已推送到 ${host}：每 ${state.minutes} 分钟答 ${state.selected.length} 题（${LEVELS[state.level].name}）`, 3600);
+    closeDrawer();
+    await refresh();
+    switchView("overview");
+  } catch (e) {
+    toast(e.message);
+  } finally {
+    state.busy = false; renderSummary();
+  }
+}
+
+/* ---------------- 手机预览 ---------------- */
+function previewKid() {
+  const draft = { minutes: state.minutes, questions: state.selected, device: ($("#drawer-device").textContent || "设备") };
+  sessionStorage.setItem("qg-draft", JSON.stringify(draft));
+  $("#phone-frame").src = "/portal?preview=1&draft=1";
+  $("#phone-modal").classList.add("on");
+}
+
+/* ---------------- 设置 ---------------- */
+function fillSettings() {
+  $("#set-enabled").checked = !!state.config.enabled;
+  $("#set-lan").value = state.config.lan || "br-lan";
+  $("#set-minutes").value = state.config.defaultMinutes || 30;
+  $("#set-reset").checked = !!state.config.resetMidnight;
+}
+
+async function saveSettings() {
+  const body = {
+    enabled: $("#set-enabled").checked,
+    lan: $("#set-lan").value.trim() || "br-lan",
+    defaultMinutes: Number($("#set-minutes").value) || 30,
+    resetMidnight: $("#set-reset").checked,
+    portalPort: state.config.portalPort || 8080,
+  };
+  try {
+    await api("/api/config", { method: "POST", body: JSON.stringify(body) });
+    $("#save-hint").textContent = "已保存 " + new Date().toLocaleTimeString("zh-CN");
+    toast("设置已保存");
+    await refresh();
+  } catch (e) { toast(e.message); }
+}
+
+/* ---------------- 事件绑定 ---------------- */
+function bind() {
+  $$(".nav-item").forEach(n => n.addEventListener("click", e => { e.preventDefault(); switchView(n.dataset.view); }));
+  $("#drawer-close").addEventListener("click", closeDrawer);
+  $("#drawer-cancel").addEventListener("click", closeDrawer);
+  $("#backdrop").addEventListener("click", closeDrawer);
+  $("#push-btn").addEventListener("click", doPush);
+  $("#preview-kid").addEventListener("click", previewKid);
+  $("#phone-close").addEventListener("click", () => { $("#phone-modal").classList.remove("on"); $("#phone-frame").src = "about:blank"; });
+  $("#phone-modal").addEventListener("click", e => { if (e.target.id === "phone-modal") { $("#phone-modal").classList.remove("on"); $("#phone-frame").src = "about:blank"; } });
+
+  $$("#minute-chips .chip").forEach(c => c.addEventListener("click", () => {
+    $$("#minute-chips .chip").forEach(x => x.classList.remove("active"));
+    c.classList.add("active");
+    if (c.dataset.min === "custom") {
+      $("#custom-min-wrap").classList.remove("hidden");
+      state.minutes = Number($("#min-range").value);
+    } else {
+      $("#custom-min-wrap").classList.add("hidden");
+      state.minutes = Number(c.dataset.min);
+    }
+    $("#min-val").textContent = state.minutes;
+    updateMinuteNote(); renderSummary();
+  }));
+  $("#min-range").addEventListener("input", e => {
+    state.minutes = Number(e.target.value);
+    $("#min-val").textContent = state.minutes;
+    updateMinuteNote(); renderSummary();
+  });
+  $("#reroll").addEventListener("click", async () => { await loadBank(); toast("换了一批新题目"); });
+  $("#bank-regen").addEventListener("click", async () => { await loadBank(); });
+  $("#save-settings").addEventListener("click", saveSettings);
+  $("#repair-nft").addEventListener("click", repairNft);
+  $("#warn-repair").addEventListener("click", repairNft);
+  $("#global-switch").addEventListener("change", async e => {
+    const cfg = { ...state.config, enabled: e.target.checked };
+    try {
+      await api("/api/config", { method: "POST", body: JSON.stringify(cfg) });
+      toast(e.target.checked ? "管控已开启" : "管控已关闭，所有设备恢复上网");
+      await refresh();
+    } catch (err) { toast(err.message); e.target.checked = !e.target.checked; }
+  });
+  document.addEventListener("keydown", e => { if (e.key === "Escape") { closeDrawer(); $("#phone-modal").classList.remove("on"); } });
+}
+
+bind();
+switchView("overview");
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 5000);

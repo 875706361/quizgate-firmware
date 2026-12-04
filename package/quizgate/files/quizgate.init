@@ -1,0 +1,45 @@
+#!/bin/sh /etc/rc.common
+# QuizGate — 孩子上网时间管家
+USE_PROCD=1
+START=95
+STOP=10
+
+start_service() {
+	local enabled listen lan
+
+	config_load quizgate
+	config_get_bool enabled main enabled 1
+	config_get listen main listen '0.0.0.0:8080'
+	config_get lan main lan 'br-lan'
+
+	[ "$enabled" = "1" ] || {
+		logger -t quizgate "已在 UCI 中禁用，不启动"
+		return 0
+	}
+
+	if ! command -v nft >/dev/null 2>&1; then
+		logger -t quizgate "缺少 nftables，后台尝试安装"
+		( sleep 5; opkg update >/dev/null 2>&1; \
+		  opkg install nftables-json kmod-nft-nat >/dev/null 2>&1 || \
+		  opkg install nftables kmod-nft-nat >/dev/null 2>&1; \
+		  /etc/init.d/quizgate restart ) >/dev/null 2>&1 &
+	fi
+
+	procd_open_instance
+	procd_set_param command /usr/bin/quizgate -listen "$listen" -lan "$lan" -data /etc/quizgate
+	procd_set_param respawn 3600 5 5
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_set_param limits nofile="1024 1024"
+	procd_set_param file /etc/quizgate/config.json /etc/quizgate/state.json
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger quizgate
+}
+
+reload_service() {
+	stop
+	start
+}

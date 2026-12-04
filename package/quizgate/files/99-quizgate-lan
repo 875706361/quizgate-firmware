@@ -1,0 +1,14 @@
+#!/bin/sh
+# 仅在出厂默认 192.168.1.1 时改成 192.168.10.1，不覆盖已有自定义网段
+cur=$(uci -q get network.lan.ipaddr)
+if [ -z "$cur" ] || [ "$cur" = "192.168.1.1" ]; then
+	uci set network.lan.ipaddr='192.168.10.1'
+	uci set network.lan.netmask='255.255.255.0'
+	uci commit network
+	uci -q get dhcp.lan >/dev/null && {
+		uci set dhcp.lan.start='100'
+		uci set dhcp.lan.limit='150'
+		uci commit dhcp
+	}
+fi
+exit 0

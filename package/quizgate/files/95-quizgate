@@ -1,0 +1,12 @@
+#!/bin/sh
+[ -f /etc/config/quizgate ] || {
+	cat > /etc/config/quizgate <<'EOF2'
+config quizgate 'main'
+	option enabled '1'
+	option listen '0.0.0.0:8080'
+	option lan 'br-lan'
+EOF2
+}
+uci -q set quizgate.main.enabled='1'
+uci commit quizgate
+exit 0

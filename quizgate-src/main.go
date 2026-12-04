@@ -1,0 +1,1318 @@
+// QuizGate — 孩子上网时间管家（OpenWrt）
+//
+// 家长在 Web 界面里为某台设备设置「每刷 N 分钟必须做一套幼儿园题目」，
+// 并亲手挑选要推送到设备的题目；时间到后由 nftables 断网，
+// 孩子手机弹出答题页，全部答对即自动解锁，重新计时。
+package main
+
+import (
+	"embed"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"math/rand"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+//go:embed web
+var webFiles embed.FS
+
+var appVersion = "1.0.0"
+
+const nftTable = "quizgate"
+
+// ---------------------------------------------------------------- 数据结构
+
+type Question struct {
+	ID      string   `json:"id"`
+	Type    string   `json:"type"`
+	Level   string   `json:"level"`
+	Label   string   `json:"label"`
+	Prompt  string   `json:"prompt"`
+	Visual  string   `json:"visual"`
+	Options []string `json:"options"`
+	Answer  string   `json:"answer"`
+	Hint    string   `json:"hint"`
+}
+
+type Policy struct {
+	Minutes   int        `json:"minutes"`
+	Level     string     `json:"level"`
+	Questions []Question `json:"questions"`
+	PushedAt  time.Time  `json:"pushedAt"`
+}
+
+type Device struct {
+	MAC         string    `json:"mac"`
+	IP          string    `json:"ip"`
+	Host        string    `json:"host"`
+	Policy      *Policy   `json:"policy,omitempty"`
+	UsedSec     int       `json:"usedSec"`
+	Round       int       `json:"round"`
+	Passed      int       `json:"passed"`
+	Attempts    int       `json:"attempts"`
+	Blocked     bool      `json:"blocked"`
+	QuizPending bool      `json:"quizPending"`
+	Ignored     bool      `json:"ignored"`
+	LastSeen    time.Time `json:"lastSeen"`
+	UnlockUntil time.Time `json:"unlockUntil"`
+	LastBytes   uint64    `json:"lastBytes"`
+}
+
+type LogEntry struct {
+	At   time.Time `json:"at"`
+	Kind string    `json:"kind"` // info | lock | pass | fail | push | unlock
+	Text string    `json:"text"`
+}
+
+type State struct {
+	Devices map[string]*Device `json:"devices"`
+	Logs    []LogEntry         `json:"logs"`
+	Day     string             `json:"day"`
+}
+
+type Config struct {
+	Enabled        bool                `json:"enabled"`
+	LAN            string              `json:"lan"`
+	DefaultMinutes int                 `json:"defaultMinutes"`
+	ResetMidnight  bool                `json:"resetMidnight"`
+	PortalPort     int                 `json:"portalPort"`
+	Level          string              `json:"level"` // 上次选择的难度：k / p
+	Types          map[string][]string `json:"types"` // 每个难度上次勾选的题型
+}
+
+type App struct {
+	mu      sync.Mutex
+	cfg     Config
+	state   State
+	dataDir string
+	demo    bool
+	dryRun  bool
+	static  bool
+	started time.Time
+	lastNft time.Time
+}
+
+// ---------------------------------------------------------------- 题目生成
+
+type qType struct {
+	Label string
+	Level string // k = 幼儿园，p = 小学
+	Emoji string
+}
+
+var typeMeta = map[string]qType{
+	"count":   {"数一数", "k", "🔢"},
+	"add":     {"10以内加法", "k", "➕"},
+	"sub":     {"10以内减法", "k", "➖"},
+	"compare": {"比多少", "k", "⚖️"},
+	"shape":   {"认图形", "k", "🔺"},
+	"pattern": {"找规律", "k", "🔁"},
+	"add20":   {"20以内加减", "p", "➕"},
+	"mul":     {"乘法口诀", "p", "✖️"},
+	"div":     {"表内除法", "p", "➗"},
+	"cmp2":    {"比大小", "p", "⚖️"},
+	"word":    {"应用题", "p", "📖"},
+	"seq":     {"数列规律", "p", "🔢"},
+}
+
+var levelNames = map[string]string{"k": "幼儿园", "p": "小学"}
+
+var levelTypes = map[string][]string{
+	"k": {"count", "add", "sub", "compare", "shape", "pattern"},
+	"p": {"add20", "mul", "div", "cmp2", "word", "seq"},
+}
+
+func typeLabel(typ string) string {
+	if t, ok := typeMeta[typ]; ok {
+		return t.Label
+	}
+	return "小题目"
+}
+
+func typeLevel(typ string) string {
+	if t, ok := typeMeta[typ]; ok {
+		return t.Level
+	}
+	return "k"
+}
+
+func normLevel(l string) string {
+	if l == "p" {
+		return "p"
+	}
+	return "k"
+}
+
+var emojis = []string{"🍎", "🍓", "🐟", "🎈", "⭐", "🍪", "🐣", "🌸"}
+
+func rep(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat(s, n)
+}
+
+func joinNums(vals []int) []string {
+	out := make([]string, 0, len(vals))
+	for _, v := range vals {
+		out = append(out, strconv.Itoa(v))
+	}
+	return out
+}
+
+func shuffleStrings(in []string) []string {
+	out := append([]string(nil), in...)
+	rand.Shuffle(len(out), func(i, j int) { out[i], out[j] = out[j], out[i] })
+	return out
+}
+
+func newID() string {
+	return fmt.Sprintf("q%d%03d", time.Now().UnixNano()%100000, rand.Intn(999))
+}
+
+func numOptions(answer int, pool []int) []string {
+	set := map[int]bool{answer: true}
+	vals := []int{answer}
+	for _, p := range pool {
+		if p >= 0 && len(vals) < 3 && !set[p] {
+			set[p] = true
+			vals = append(vals, p)
+		}
+	}
+	return shuffleStrings(joinNums(vals))
+}
+
+func mkQuestion(typ, prompt, visual string, options []string, answer, hint string) Question {
+	return Question{
+		ID: newID(), Type: typ, Level: typeLevel(typ), Label: typeLabel(typ),
+		Prompt: prompt, Visual: visual, Options: options, Answer: answer, Hint: hint,
+	}
+}
+
+func genQuestion(typ string) Question {
+	e := emojis[rand.Intn(len(emojis))]
+	switch typ {
+	// ---------------- 幼儿园
+	case "add":
+		a := 1 + rand.Intn(5)
+		b := 1 + rand.Intn(5)
+		if a+b > 10 {
+			b = 10 - a
+		}
+		ans := a + b
+		return mkQuestion(typ, "一共有几个？", rep(e, a)+"  +  "+rep(e, b),
+			numOptions(ans, []int{ans - 1, ans + 1, ans + 2}), strconv.Itoa(ans),
+			fmt.Sprintf("先数左边 %d 个，再往后数 %d 个", a, b))
+	case "sub":
+		a := 4 + rand.Intn(6) // 4..9
+		b := 1 + rand.Intn(a-2)
+		ans := a - b
+		return mkQuestion(typ, fmt.Sprintf("篮子里有 %d 个%s，拿走 %d 个，还剩几个？", a, e, b), rep(e, a),
+			numOptions(ans, []int{ans + 1, ans - 1, ans + 2}), strconv.Itoa(ans),
+			fmt.Sprintf("从 %d 往前数 %d 个数", a, b))
+	case "compare":
+		l := 2 + rand.Intn(5)
+		r := 2 + rand.Intn(5)
+		ans := "左边多"
+		if r > l {
+			ans = "右边多"
+		} else if r == l {
+			ans = "一样多"
+		}
+		return mkQuestion(typ, "哪一边更多呢？", "左边 "+rep(e, l)+"\n右边 "+rep("🐟", r),
+			shuffleStrings([]string{"左边多", "右边多", "一样多"}), ans,
+			"两边一个一个配对，剩下没人配的那边更多")
+	case "shape":
+		type sh struct{ icon, name string }
+		all := []sh{{"▲", "三角形"}, {"●", "圆形"}, {"■", "正方形"}, {"★", "星星"}}
+		target := all[rand.Intn(len(all))]
+		opts := make([]string, 0, 4)
+		for _, s := range all {
+			opts = append(opts, s.icon)
+		}
+		return mkQuestion(typ, "点一点，"+target.name+"在哪里？", "",
+			shuffleStrings(opts), target.icon, "三角形有 3 个尖尖的角哦")
+	case "pattern":
+		pairs := [][2]string{{"🔴", "🔵"}, {"🌞", "🌙"}, {"🐰", "🥕"}, {"🔺", "🔻"}}
+		p := pairs[rand.Intn(len(pairs))]
+		n := 2 + rand.Intn(2)
+		var sb strings.Builder
+		for i := 0; i < n; i++ {
+			sb.WriteString(p[0] + p[1])
+		}
+		sb.WriteString(p[0] + "❓")
+		return mkQuestion(typ, "找规律，问号后面应该是什么？", sb.String(),
+			shuffleStrings([]string{p[0], p[1]}), p[1], "看看前面是不是一直两个两个重复出现")
+
+	// ---------------- 小学
+	case "add20":
+		a := 6 + rand.Intn(10) // 6..15
+		b := 1 + rand.Intn(9)
+		if a+b > 20 {
+			b = 20 - a
+		}
+		ans := a + b
+		return mkQuestion(typ, "算一算，答案是多少？", fmt.Sprintf("%d + %d = ?", a, b),
+			numOptions(ans, []int{ans - 2, ans + 1, ans + 2, ans - 10}), strconv.Itoa(ans),
+			fmt.Sprintf("把 %d 拆成 %d 和 %d，先凑十", b, 10-a%10, b-(10-a%10)))
+	case "mul":
+		a := 2 + rand.Intn(8)
+		b := 2 + rand.Intn(8)
+		ans := a * b
+		return mkQuestion(typ, "背一背乘法口诀，等于几？", fmt.Sprintf("%d × %d = ?", a, b),
+			numOptions(ans, []int{ans - a, ans + a, ans - 1, ans + 2}), strconv.Itoa(ans),
+			fmt.Sprintf("想一想「%d 几得 %d」的口诀", a, ans))
+	case "div":
+		b := 2 + rand.Intn(8)
+		q := 2 + rand.Intn(8)
+		a := b * q
+		return mkQuestion(typ, "平均分一分，每份是多少？", fmt.Sprintf("%d ÷ %d = ?", a, b),
+			numOptions(q, []int{q + 1, q - 1, q + 2}), strconv.Itoa(q),
+			fmt.Sprintf("想一想 %d 乘几等于 %d", b, a))
+	case "cmp2":
+		x := 11 + rand.Intn(80)
+		y := 11 + rand.Intn(80)
+		for y == x {
+			y = 11 + rand.Intn(80)
+		}
+		ans := x
+		if y > x {
+			ans = y
+		}
+		return mkQuestion(typ, "下面哪个数更大？", fmt.Sprintf("%d      %d", x, y),
+			shuffleStrings([]string{strconv.Itoa(x), strconv.Itoa(y)}), strconv.Itoa(ans),
+			"先比十位，十位一样再比个位")
+	case "word":
+		kind := rand.Intn(4)
+		var prompt, visual, hint string
+		var ans int
+		switch kind {
+		case 0:
+			a := 8 + rand.Intn(11)
+			b := 2 + rand.Intn(a-3)
+			ans = a - b
+			prompt = fmt.Sprintf("小明有 %d 颗糖，吃掉了 %d 颗，还剩几颗？", a, b)
+			hint = "吃掉就是减去"
+		case 1:
+			a := 5 + rand.Intn(9)
+			b := 5 + rand.Intn(9)
+			ans = a + b
+			prompt = fmt.Sprintf("班里有 %d 个男生，%d 个女生，一共有多少人？", a, b)
+			hint = "一共就是把两部分合起来"
+		case 2:
+			a := 2 + rand.Intn(8)
+			b := 2 + rand.Intn(8)
+			ans = a * b
+			prompt = fmt.Sprintf("一本书每天看 %d 页，%d 天看完，这本书一共多少页？", a, b)
+			hint = "每天看的页数乘天数"
+		default:
+			b := 2 + rand.Intn(7)
+			q := 2 + rand.Intn(8)
+			ans = q
+			prompt = fmt.Sprintf("有 %d 个苹果，平均分给 %d 个小朋友，每人分到几个？", b*q, b)
+			hint = "平均分就是用除法"
+		}
+		visual = ""
+		return mkQuestion(typ, prompt, visual,
+			numOptions(ans, []int{ans + 1, ans - 1, ans + 3, ans - 2}), strconv.Itoa(ans), hint)
+	case "seq":
+		d := 2 + rand.Intn(8)
+		start := 1 + rand.Intn(9)
+		nums := []string{}
+		for i := 0; i < 4; i++ {
+			nums = append(nums, strconv.Itoa(start+i*d))
+		}
+		ans := start + 4*d
+		return mkQuestion(typ, "找规律，问号处应该填几？", strings.Join(nums, ", ")+", ?",
+			numOptions(ans, []int{ans - d, ans + d, ans + 1}), strconv.Itoa(ans),
+			fmt.Sprintf("后一个数都比前一个数大 %d", d))
+
+	// ---------------- 幼儿园：数一数（默认）
+	default:
+		n := 3 + rand.Intn(7) // 3..9
+		return mkQuestion("count", "数一数，图里有几个？", rep(e, n),
+			numOptions(n, []int{n - 1, n + 1, n + 2}), strconv.Itoa(n),
+			"用小手指着，一个一个地数")
+	}
+}
+
+func genBank(level string, types []string, n int) []Question {
+	level = normLevel(level)
+	if n < 1 {
+		n = 1
+	}
+	if n > 60 {
+		n = 60
+	}
+	allowed := map[string]bool{}
+	for _, t := range levelTypes[level] {
+		allowed[t] = true
+	}
+	clean := make([]string, 0, len(types))
+	for _, t := range types {
+		if allowed[t] {
+			clean = append(clean, t)
+		}
+	}
+	if len(clean) == 0 {
+		clean = levelTypes[level]
+	}
+	out := make([]Question, 0, n)
+	for i := 0; i < n; i++ {
+		out = append(out, genQuestion(clean[i%len(clean)]))
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- nftables
+
+func (a *App) nftBin() string {
+	p, err := exec.LookPath("nft")
+	if err != nil {
+		return ""
+	}
+	return p
+}
+
+func (a *App) runNft(script string) error {
+	bin := a.nftBin()
+	if bin == "" {
+		return fmt.Errorf("nft 未安装")
+	}
+	cmd := exec.Command(bin, "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("nft: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func (a *App) ruleset() string {
+	var sb strings.Builder
+	sb.WriteString("table inet " + nftTable + " {\n")
+	sb.WriteString("\tset blocked {\n\t\ttype ipv4_addr\n\t\tflags timeout\n\t\tcomment \"quizgate-blocked\"\n\t}\n")
+	sb.WriteString("\tchain acct {\n\t\ttype filter hook forward priority 0; policy accept;\n")
+	keys := make([]string, 0, len(a.state.Devices))
+	for k := range a.state.Devices {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		d := a.state.Devices[k]
+		if d.IP == "" || d.Ignored {
+			continue
+		}
+		sb.WriteString(fmt.Sprintf("\t\tip saddr %s counter comment \"qg:%s\"\n", d.IP, d.MAC))
+	}
+	sb.WriteString("\t}\n")
+	sb.WriteString("\tchain enforce {\n\t\ttype filter hook forward priority -20; policy accept;\n")
+	sb.WriteString("\t\tip saddr @blocked counter drop\n")
+	sb.WriteString("\t}\n")
+	sb.WriteString("\tchain portal {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n")
+	sb.WriteString(fmt.Sprintf("\t\tip saddr @blocked tcp dport 80 redirect to :%d\n", a.cfg.PortalPort))
+	sb.WriteString("\t\tip saddr @blocked udp dport 53 redirect to :53\n")
+	sb.WriteString("\t\tip saddr @blocked tcp dport 53 redirect to :53\n")
+	sb.WriteString("\t}\n")
+	sb.WriteString("}\n")
+	return sb.String()
+}
+
+// syncNft 重建表并把当前 blocked 状态写回
+func (a *App) syncNft() {
+	script := a.ruleset()
+	if a.dryRun || a.demo {
+		_ = os.WriteFile(filepath.Join(a.dataDir, "quizgate.nft"), []byte(script), 0o644)
+		return
+	}
+	if a.nftBin() == "" {
+		return
+	}
+	// 先删旧表（表不存在时会报错，忽略即可），再整表下发
+	_ = a.runNft("delete table inet " + nftTable + "\n")
+	full := script
+	// 重建后重新标记被锁设备
+	for _, d := range a.state.Devices {
+		if d.Blocked && d.IP != "" {
+			full += fmt.Sprintf("add element inet %s blocked { %s timeout 12h }\n", nftTable, d.IP)
+		}
+	}
+	if err := a.runNft(full); err != nil {
+		log.Printf("同步 nft 失败: %v", err)
+	}
+	for _, d := range a.state.Devices {
+		d.LastBytes = 0
+	}
+}
+
+func (a *App) setBlocked(ip string, blocked bool) {
+	if ip == "" {
+		return
+	}
+	if a.dryRun || a.demo {
+		log.Printf("[demo] %s blocked=%v", ip, blocked)
+		return
+	}
+	var s string
+	if blocked {
+		s = fmt.Sprintf("add element inet %s blocked { %s timeout 12h }\n", nftTable, ip)
+	} else {
+		s = fmt.Sprintf("delete element inet %s blocked { %s }\n", nftTable, ip)
+	}
+	if err := a.runNft(s); err != nil && blocked {
+		log.Printf("设置封锁失败: %v", err)
+	}
+}
+
+// 读取每台设备的累计字节，用于判断「是否真的在用」
+func (a *App) readCounters() map[string]uint64 {
+	out := map[string]uint64{}
+	if a.dryRun || a.demo {
+		return out
+	}
+	bin := a.nftBin()
+	if bin == "" {
+		return out
+	}
+	raw, err := exec.Command(bin, "-j", "list", "chain", "inet", nftTable, "acct").Output()
+	if err != nil {
+		return out
+	}
+	var doc struct {
+		Nftables []map[string]json.RawMessage `json:"nftables"`
+	}
+	if json.Unmarshal(raw, &doc) != nil {
+		return out
+	}
+	for _, item := range doc.Nftables {
+		ruleRaw, ok := item["rule"]
+		if !ok {
+			continue
+		}
+		var rule struct {
+			Comment string                       `json:"comment"`
+			Expr    []map[string]json.RawMessage `json:"expr"`
+		}
+		if json.Unmarshal(ruleRaw, &rule) != nil {
+			continue
+		}
+		if !strings.HasPrefix(rule.Comment, "qg:") {
+			continue
+		}
+		mac := strings.TrimPrefix(rule.Comment, "qg:")
+		for _, e := range rule.Expr {
+			if c, ok := e["counter"]; ok {
+				var cnt struct {
+					Bytes uint64 `json:"bytes"`
+				}
+				if json.Unmarshal(c, &cnt) == nil {
+					out[mac] = cnt.Bytes
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ---------------------------------------------------------------- 系统信息
+
+var demoDevices = []struct {
+	MAC, IP, Host string
+	Used, Budget  int
+	Blocked       bool
+}{
+	{"A4:CF:12:8E:31:07", "192.168.1.36", "小雨的iPad", 18 * 60, 30, false},
+	{"7C:8B:CA:44:19:E2", "192.168.1.58", "Redmi Note 12（姐姐）", 30 * 60, 30, true},
+	{"AC:DE:48:11:22:33", "192.168.1.61", "妈妈的小米13", 0, 0, false},
+	{"F0:18:98:AE:55:12", "192.168.1.72", "步步高学习机", 6 * 60, 45, false},
+}
+
+func (a *App) refreshDevices() {
+	// DHCP 租约
+	leases, err := os.ReadFile("/tmp/dhcp.leases")
+	seen := map[string]bool{}
+	if err == nil {
+		for _, line := range strings.Split(string(leases), "\n") {
+			f := strings.Fields(line)
+			if len(f) < 4 {
+				continue
+			}
+			ip, mac, host := f[2], strings.ToUpper(f[1]), f[3]
+			if net.ParseIP(ip) == nil {
+				continue
+			}
+			seen[mac] = true
+			d := a.state.Devices[mac]
+			if d == nil {
+				d = &Device{MAC: mac, Round: 1}
+				a.state.Devices[mac] = d
+			}
+			d.IP = ip
+			if host != "*" {
+				d.Host = host
+			}
+			d.LastSeen = time.Now()
+		}
+	}
+	// ARP / 邻居表补充在线状态
+	if a.cfg.LAN != "" {
+		if out, err := exec.Command("ip", "neigh", "show", "dev", a.cfg.LAN).Output(); err == nil {
+			for _, line := range strings.Split(string(out), "\n") {
+				f := strings.Fields(line)
+				if len(f) < 5 || net.ParseIP(f[0]) == nil {
+					continue
+				}
+				state := f[len(f)-1]
+				for _, d := range a.state.Devices {
+					if d.IP == f[0] && (state == "REACHABLE" || state == "DELAY" || state == "STALE") {
+						d.LastSeen = time.Now()
+					}
+				}
+			}
+		}
+	}
+}
+
+func (a *App) addLog(kind, text string) {
+	a.state.Logs = append([]LogEntry{{At: time.Now(), Kind: kind, Text: text}}, a.state.Logs...)
+	if len(a.state.Logs) > 200 {
+		a.state.Logs = a.state.Logs[:200]
+	}
+}
+
+func (a *App) save() error {
+	b, err := json.MarshalIndent(a.state, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(a.dataDir, "state.json.tmp")
+	if err := os.WriteFile(tmp, b, 0o644); err != nil {
+		return err
+	}
+	return os.Rename(tmp, filepath.Join(a.dataDir, "state.json"))
+}
+
+func (a *App) load() {
+	b, err := os.ReadFile(filepath.Join(a.dataDir, "state.json"))
+	if err != nil {
+		return
+	}
+	_ = json.Unmarshal(b, &a.state)
+	if a.state.Devices == nil {
+		a.state.Devices = map[string]*Device{}
+	}
+}
+
+func (a *App) loadConfig() {
+	b, err := os.ReadFile(filepath.Join(a.dataDir, "config.json"))
+	if err == nil {
+		_ = json.Unmarshal(b, &a.cfg)
+	}
+	if a.cfg.LAN == "" {
+		a.cfg.LAN = "br-lan"
+	}
+	if a.cfg.DefaultMinutes == 0 {
+		a.cfg.DefaultMinutes = 30
+	}
+	if a.cfg.PortalPort == 0 {
+		a.cfg.PortalPort = 8080
+	}
+	a.cfg.Level = normLevel(a.cfg.Level)
+	if a.cfg.Types == nil {
+		a.cfg.Types = map[string][]string{}
+	}
+}
+
+func (a *App) saveConfig() {
+	b, _ := json.MarshalIndent(a.cfg, "", "  ")
+	_ = os.WriteFile(filepath.Join(a.dataDir, "config.json"), b, 0o644)
+}
+
+// ---------------------------------------------------------------- 主循环
+
+func (a *App) deviceOnline(d *Device) bool {
+	return time.Since(d.LastSeen) < 150*time.Second
+}
+
+func (a *App) tick() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if !a.demo {
+		a.refreshDevices()
+	}
+
+	// 午夜重置
+	if a.cfg.ResetMidnight {
+		today := time.Now().Format("2006-01-02")
+		if a.state.Day != "" && a.state.Day != today {
+			for _, d := range a.state.Devices {
+				if d.Blocked {
+					a.setBlocked(d.IP, false)
+				}
+				d.UsedSec = 0
+				d.Blocked = false
+				d.QuizPending = false
+			}
+			a.addLog("info", "新的一天，全部设备的计时已重置")
+		}
+		a.state.Day = today
+	}
+
+	counters := a.readCounters()
+	now := time.Now()
+
+	for _, d := range a.state.Devices {
+		if a.demo {
+			d.LastSeen = now
+		}
+		if d.Ignored || d.Policy == nil || d.IP == "" {
+			continue
+		}
+		if !a.cfg.Enabled {
+			continue
+		}
+		// 家长临时解锁
+		if !d.UnlockUntil.IsZero() && now.Before(d.UnlockUntil) {
+			if d.Blocked {
+				d.Blocked = false
+				a.setBlocked(d.IP, false)
+			}
+			continue
+		} else if !d.UnlockUntil.IsZero() && !now.Before(d.UnlockUntil) {
+			d.UnlockUntil = time.Time{}
+		}
+		if d.Blocked || !a.deviceOnline(d) {
+			continue
+		}
+		bytes := counters[d.MAC]
+		delta := uint64(0)
+		if bytes >= d.LastBytes {
+			delta = bytes - d.LastBytes
+		}
+		d.LastBytes = bytes
+		active := delta >= 1500
+		if a.demo && !a.static {
+			active = true
+		}
+		if active {
+			d.UsedSec += 3
+		}
+		if d.UsedSec >= d.Policy.Minutes*60 {
+			d.UsedSec = d.Policy.Minutes * 60
+			d.Blocked = true
+			d.QuizPending = true
+			a.setBlocked(d.IP, true)
+			a.addLog("lock", fmt.Sprintf("%s 使用满 %d 分钟，已断网，等待答题", a.name(d), d.Policy.Minutes))
+		}
+	}
+	_ = a.save()
+}
+
+func (a *App) name(d *Device) string {
+	if d.Host != "" && d.Host != "*" {
+		return d.Host
+	}
+	return d.IP
+}
+
+func (a *App) loop() {
+	t := time.NewTicker(3 * time.Second)
+	for range t.C {
+		a.tick()
+	}
+}
+
+// ---------------------------------------------------------------- HTTP
+
+type deviceView struct {
+	MAC          string    `json:"mac"`
+	IP           string    `json:"ip"`
+	Host         string    `json:"host"`
+	Online       bool      `json:"online"`
+	Status       string    `json:"status"`
+	StatusText   string    `json:"statusText"`
+	UsedSec      int       `json:"usedSec"`
+	BudgetSec    int       `json:"budgetSec"`
+	RemainingSec int       `json:"remainingSec"`
+	Minutes      int       `json:"minutes"`
+	Level        string    `json:"level"`
+	Round        int       `json:"round"`
+	Passed       int       `json:"passed"`
+	Questions    int       `json:"questions"`
+	Blocked      bool      `json:"blocked"`
+	Ignored      bool      `json:"ignored"`
+	UnlockUntil  time.Time `json:"unlockUntil"`
+	LastSeen     time.Time `json:"lastSeen"`
+}
+
+func policyLevel(p *Policy) string {
+	if p == nil {
+		return "k"
+	}
+	if p.Level != "" {
+		return normLevel(p.Level)
+	}
+	if len(p.Questions) > 0 {
+		return normLevel(p.Questions[0].Level)
+	}
+	return "k"
+}
+
+func (a *App) view(d *Device) deviceView {
+	v := deviceView{
+		MAC: d.MAC, IP: d.IP, Host: d.Host, Online: a.deviceOnline(d),
+		UsedSec: d.UsedSec, Round: d.Round, Passed: d.Passed,
+		Blocked: d.Blocked, Ignored: d.Ignored, UnlockUntil: d.UnlockUntil, LastSeen: d.LastSeen,
+	}
+	if d.Policy != nil {
+		v.Minutes = d.Policy.Minutes
+		v.Level = policyLevel(d.Policy)
+		v.Questions = len(d.Policy.Questions)
+		v.BudgetSec = d.Policy.Minutes * 60
+		v.RemainingSec = v.BudgetSec - d.UsedSec
+		if v.RemainingSec < 0 {
+			v.RemainingSec = 0
+		}
+	}
+	switch {
+	case d.Ignored:
+		v.Status, v.StatusText = "free", "不管控"
+	case d.Policy == nil:
+		v.Status, v.StatusText = "free", "未设置"
+	case d.Blocked:
+		v.Status, v.StatusText = "locked", "已断网 · 待答题"
+	case !v.Online:
+		v.Status, v.StatusText = "offline", "离线"
+	case d.UsedSec == 0:
+		v.Status, v.StatusText = "running", "刚开始使用"
+	default:
+		v.Status, v.StatusText = "running", "使用中"
+	}
+	return v
+}
+
+func writeJSON(w http.ResponseWriter, code int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	views := make([]deviceView, 0, len(a.state.Devices))
+	for _, d := range a.state.Devices {
+		views = append(views, a.view(d))
+	}
+	sort.Slice(views, func(i, j int) bool {
+		return views[i].UsedSec > views[j].UsedSec
+	})
+	writeJSON(w, 200, map[string]interface{}{
+		"devices":      views,
+		"config":       a.cfg,
+		"logs":         a.state.Logs,
+		"version":      appVersion,
+		"demo":         a.demo,
+		"nftAvailable": a.nftAvailable() || a.demo || a.dryRun,
+		"serverNow":    time.Now(),
+	})
+}
+
+func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MAC       string     `json:"mac"`
+		Minutes   int        `json:"minutes"`
+		Questions []Question `json:"questions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	if req.Minutes < 1 || req.Minutes > 480 {
+		writeJSON(w, 400, map[string]string{"error": "时长需在 1~480 分钟之间"})
+		return
+	}
+	if len(req.Questions) < 1 || len(req.Questions) > 10 {
+		writeJSON(w, 400, map[string]string{"error": "请选择 1~10 道题目"})
+		return
+	}
+	for i, q := range req.Questions {
+		if q.Prompt == "" || len(q.Options) < 2 || q.Answer == "" {
+			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("第 %d 题内容不完整", i+1)})
+			return
+		}
+		if !contains(q.Options, q.Answer) {
+			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("第 %d 题的答案不在选项里", i+1)})
+			return
+		}
+		req.Questions[i].Label = typeLabel(q.Type)
+		req.Questions[i].Level = typeLevel(q.Type)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.state.Devices[req.MAC]
+	if d == nil {
+		writeJSON(w, 404, map[string]string{"error": "设备不存在"})
+		return
+	}
+	d.Policy = &Policy{Minutes: req.Minutes, Level: req.Questions[0].Level, Questions: req.Questions, PushedAt: time.Now()}
+	d.UsedSec = 0
+	d.Blocked = false
+	d.QuizPending = false
+	d.UnlockUntil = time.Time{}
+	if d.Round == 0 {
+		d.Round = 1
+	}
+	a.setBlocked(d.IP, false)
+	a.addLog("push", fmt.Sprintf("已向 %s 推送规则：每使用 %d 分钟答 %d 道题", a.name(d), req.Minutes, len(req.Questions)))
+	_ = a.save()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "device": a.view(d)})
+}
+
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
+	// /api/device/{mac}/{action}
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/api/device/"), "/")
+	if len(parts) != 2 {
+		writeJSON(w, 400, map[string]string{"error": "路径错误"})
+		return
+	}
+	mac, action := parts[0], parts[1]
+	var body struct {
+		Minutes int  `json:"minutes"`
+		On      bool `json:"on"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.state.Devices[mac]
+	if d == nil {
+		writeJSON(w, 404, map[string]string{"error": "设备不存在"})
+		return
+	}
+	switch action {
+	case "lock":
+		if d.Policy == nil {
+			writeJSON(w, 400, map[string]string{"error": "请先设置题目再锁定"})
+			return
+		}
+		d.Blocked = true
+		d.QuizPending = true
+		d.UsedSec = d.Policy.Minutes * 60
+		a.setBlocked(d.IP, true)
+		a.addLog("lock", fmt.Sprintf("家长手动断网：%s", a.name(d)))
+	case "unlock":
+		m := body.Minutes
+		if m <= 0 {
+			m = 15
+		}
+		d.Blocked = false
+		d.QuizPending = false
+		d.UsedSec = 0
+		d.LastBytes = 0
+		d.UnlockUntil = time.Now().Add(time.Duration(m) * time.Minute)
+		a.setBlocked(d.IP, false)
+		a.addLog("unlock", fmt.Sprintf("家长临时放行 %s %d 分钟", a.name(d), m))
+	case "reset":
+		if d.Blocked {
+			a.setBlocked(d.IP, false)
+		}
+		d.Policy = nil
+		d.UsedSec = 0
+		d.Blocked = false
+		d.QuizPending = false
+		d.UnlockUntil = time.Time{}
+		d.Round = 0
+		a.addLog("info", fmt.Sprintf("已取消 %s 的管控", a.name(d)))
+	case "ignore":
+		d.Ignored = body.On
+		if d.Ignored && d.Blocked {
+			d.Blocked = false
+			a.setBlocked(d.IP, false)
+		}
+	default:
+		writeJSON(w, 400, map[string]string{"error": "未知操作"})
+		return
+	}
+	_ = a.save()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "device": a.view(d)})
+}
+
+func (a *App) handleBank(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	level := normLevel(q.Get("level"))
+	n, _ := strconv.Atoi(q.Get("count"))
+	if n <= 0 {
+		n = 12
+	}
+	var types []string
+	for _, t := range strings.Split(q.Get("types"), ",") {
+		if _, ok := typeMeta[t]; ok {
+			types = append(types, t)
+		}
+	}
+	writeJSON(w, 200, map[string]interface{}{
+		"level": level, "questions": genBank(level, types, n),
+	})
+}
+
+func (a *App) nftAvailable() bool {
+	_, err := exec.LookPath("nft")
+	return err == nil
+}
+
+// ensureNft 尽力自动装好依赖（离线时返回 false，由界面提示家长）
+func (a *App) ensureNft() bool {
+	if a.nftAvailable() {
+		return true
+	}
+	if a.demo || a.dryRun {
+		return true
+	}
+	log.Printf("缺少 nftables，尝试自动安装依赖")
+	for _, args := range [][]string{{"update"}, {"install", "nftables"}, {"install", "kmod-nft-nat"}} {
+		cmd := exec.Command("opkg", args...)
+		cmd.Env = append(os.Environ(), "IPKG_NO_SCRIPT=1")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			log.Printf("opkg %v 失败: %v %s", args, err, strings.TrimSpace(string(out)))
+		}
+	}
+	ok := a.nftAvailable()
+	if ok {
+		log.Printf("依赖安装完成，重新下发 nft 规则")
+		a.mu.Lock()
+		a.syncNft()
+		a.mu.Unlock()
+	}
+	return ok
+}
+
+func (a *App) handleRepair(w http.ResponseWriter, r *http.Request) {
+	ok := a.ensureNft()
+	if ok {
+		a.mu.Lock()
+		a.addLog("info", "依赖检查完成，nftables 可用")
+		a.mu.Unlock()
+	} else {
+		a.mu.Lock()
+		a.addLog("info", "nftables 仍不可用，请检查网络后手动 opkg install nftables")
+		a.mu.Unlock()
+	}
+	writeJSON(w, 200, map[string]interface{}{"ok": ok, "nftAvailable": ok})
+}
+
+func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
+	var req Config
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if req.DefaultMinutes < 1 || req.DefaultMinutes > 480 {
+		writeJSON(w, 400, map[string]string{"error": "默认时长不合法"})
+		return
+	}
+	req.Level = normLevel(req.Level)
+	if req.Types == nil {
+		req.Types = map[string][]string{}
+	}
+	a.cfg = req
+	a.saveConfig()
+	if !a.cfg.Enabled {
+		for _, d := range a.state.Devices {
+			if d.Blocked {
+				d.Blocked = false
+				d.QuizPending = false
+				a.setBlocked(d.IP, false)
+			}
+		}
+	} else {
+		a.syncNft()
+	}
+	a.addLog("info", "家长更新了全局设置")
+	_ = a.save()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "config": a.cfg})
+}
+
+// ------- 孩子端
+
+func clientIP(r *http.Request) string {
+	h, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return h
+}
+
+func (a *App) findDevice(r *http.Request) *Device {
+	if mac := r.URL.Query().Get("mac"); mac != "" {
+		if d := a.state.Devices[strings.ToUpper(mac)]; d != nil {
+			return d
+		}
+	}
+	ip := clientIP(r)
+	for _, d := range a.state.Devices {
+		if d.IP == ip {
+			return d
+		}
+	}
+	return nil
+}
+
+func publicQuestions(qs []Question) []map[string]interface{} {
+	out := make([]map[string]interface{}, 0, len(qs))
+	for _, q := range qs {
+		out = append(out, map[string]interface{}{
+			"id": q.ID, "type": q.Type, "label": q.Label, "prompt": q.Prompt,
+			"visual": q.Visual, "options": q.Options, "hint": q.Hint,
+		})
+	}
+	return out
+}
+
+func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.findDevice(r)
+	if d == nil {
+		writeJSON(w, 404, map[string]string{"error": "没有识别到设备，请连接家中 Wi-Fi 后再试"})
+		return
+	}
+	preview := r.URL.Query().Get("preview") == "1"
+	if d.Policy == nil {
+		writeJSON(w, 200, map[string]interface{}{"state": "ok", "mac": d.MAC, "device": a.name(d), "minutes": 0, "questions": []interface{}{}})
+		return
+	}
+	if !d.Blocked && !d.QuizPending && !preview {
+		writeJSON(w, 200, map[string]interface{}{
+			"state": "ok", "mac": d.MAC, "device": a.name(d), "minutes": d.Policy.Minutes,
+			"remain": d.Policy.Minutes*60 - d.UsedSec, "questions": []interface{}{},
+		})
+		return
+	}
+	writeJSON(w, 200, map[string]interface{}{
+		"state":     "locked",
+		"mac":       d.MAC,
+		"device":    a.name(d),
+		"minutes":   d.Policy.Minutes,
+		"round":     d.Round,
+		"questions": publicQuestions(d.Policy.Questions),
+		"preview":   preview,
+	})
+}
+
+// 单题判定：孩子点一下就能知道对错，但答案始终留在路由器上
+func (a *App) handleCheck(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MAC    string `json:"mac"`
+		ID     string `json:"id"`
+		Choice string `json:"choice"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.state.Devices[strings.ToUpper(req.MAC)]
+	if d == nil || d.Policy == nil {
+		writeJSON(w, 404, map[string]string{"error": "没有答题任务"})
+		return
+	}
+	for _, q := range d.Policy.Questions {
+		if q.ID == req.ID {
+			ok := req.Choice == q.Answer
+			writeJSON(w, 200, map[string]interface{}{"ok": ok})
+			return
+		}
+	}
+	writeJSON(w, 404, map[string]string{"error": "题目不存在"})
+}
+
+func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MAC     string            `json:"mac"`
+		Answers map[string]string `json:"answers"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	d := a.state.Devices[strings.ToUpper(req.MAC)]
+	if d == nil || d.Policy == nil {
+		writeJSON(w, 404, map[string]string{"error": "设备没有答题任务"})
+		return
+	}
+	correct := 0
+	wrong := []string{}
+	for _, q := range d.Policy.Questions {
+		if req.Answers[q.ID] == q.Answer {
+			correct++
+		} else {
+			wrong = append(wrong, q.ID)
+		}
+	}
+	if correct != len(d.Policy.Questions) {
+		d.Attempts++
+		a.addLog("fail", fmt.Sprintf("%s 答对 %d/%d 题，继续作答", a.name(d), correct, len(d.Policy.Questions)))
+		_ = a.save()
+		writeJSON(w, 200, map[string]interface{}{"ok": false, "correct": correct, "total": len(d.Policy.Questions), "wrong": wrong})
+		return
+	}
+	d.Blocked = false
+	d.QuizPending = false
+	d.UsedSec = 0
+	d.LastBytes = 0
+	d.Round++
+	d.Passed++
+	d.Attempts = 0
+	a.setBlocked(d.IP, false)
+	a.addLog("pass", fmt.Sprintf("%s 全部答对，解锁并重新计时 %d 分钟", a.name(d), d.Policy.Minutes))
+	_ = a.save()
+	writeJSON(w, 200, map[string]interface{}{
+		"ok": true, "correct": correct, "total": correct, "minutes": d.Policy.Minutes, "device": a.name(d),
+	})
+}
+
+func (a *App) handlePortal(w http.ResponseWriter, r *http.Request) {
+	b, err := webFiles.ReadFile("web/kid.html")
+	if err != nil {
+		http.Error(w, "not found", 404)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
+}
+
+// 安卓/iOS/Windows 的联网探测请求：被锁时 302 到答题页，正常时回 204
+func (a *App) handleProbe(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	d := a.findDevice(r)
+	locked := d != nil && (d.Blocked || d.QuizPending)
+	a.mu.Unlock()
+	if locked {
+		http.Redirect(w, r, "/portal", http.StatusFound)
+		return
+	}
+	w.WriteHeader(204)
+}
+
+func main() {
+	listen := flag.String("listen", ":8080", "监听地址")
+	dataDir := flag.String("data", "/etc/quizgate", "数据目录")
+	demo := flag.Bool("demo", false, "演示模式（不需要路由器环境）")
+	dryRun := flag.Bool("dry-run", false, "只打印 nft 规则不执行")
+	static := flag.Bool("static", false, "演示模式下冻结计时（截图用）")
+	lan := flag.String("lan", "", "LAN 网桥名，默认读取配置或 br-lan")
+	flag.Parse()
+
+	if err := os.MkdirAll(*dataDir, 0o755); err != nil {
+		log.Fatalf("创建数据目录失败: %v", err)
+	}
+	a := &App{
+		dataDir: *dataDir, demo: *demo, dryRun: *dryRun, static: *static,
+		state:   State{Devices: map[string]*Device{}},
+		started: time.Now(),
+	}
+	a.cfg = Config{Enabled: true, LAN: "br-lan", DefaultMinutes: 30, ResetMidnight: false, PortalPort: 8080}
+	a.loadConfig()
+	a.load()
+	if *lan != "" {
+		a.cfg.LAN = *lan
+	}
+	if a.demo {
+		a.state.Devices = map[string]*Device{}
+		a.state.Logs = nil
+		for _, dd := range demoDevices {
+			a.state.Devices[dd.MAC] = &Device{
+				MAC: dd.MAC, IP: dd.IP, Host: dd.Host, UsedSec: dd.Used,
+				Blocked: dd.Blocked, QuizPending: dd.Blocked, Round: 1,
+				LastSeen: time.Now(),
+			}
+		}
+		a.state.Devices["A4:CF:12:8E:31:07"].Passed = 3
+		a.state.Devices["7C:8B:CA:44:19:E2"].Passed = 2
+		a.state.Devices["F0:18:98:AE:55:12"].Passed = 1
+		a.state.Devices["A4:CF:12:8E:31:07"].Policy = &Policy{Minutes: 30, Level: "k", Questions: genBank("k", []string{"count", "add", "compare", "shape"}, 4), PushedAt: time.Now()}
+		a.state.Devices["7C:8B:CA:44:19:E2"].Policy = &Policy{Minutes: 30, Level: "k", Questions: genBank("k", []string{"count", "sub", "pattern", "compare"}, 4), PushedAt: time.Now()}
+		for _, dd := range demoDevices {
+			if dev := a.state.Devices[dd.MAC]; dev != nil && dev.Passed > 0 {
+				dev.Round = dev.Passed + 1
+			}
+		}
+		a.state.Devices["F0:18:98:AE:55:12"].Policy = &Policy{Minutes: 45, Level: "p", Questions: genBank("p", []string{"mul", "word", "seq"}, 4), PushedAt: time.Now()}
+		a.addLog("pass", "Redmi Note 12（姐姐）全部答对，解锁并重新计时 30 分钟")
+		a.addLog("lock", "Redmi Note 12（姐姐）使用满 30 分钟，已断网，等待答题")
+		a.addLog("push", "已向 小雨的iPad 推送规则：每使用 30 分钟答 4 道题")
+		a.addLog("info", "系统启动，管控已开启")
+	}
+	if !a.demo {
+		a.syncNft()
+	}
+	if a.state.Logs == nil {
+		a.state.Logs = []LogEntry{}
+	}
+
+	mux := a.routes()
+	go a.loop()
+	if !a.demo && !a.dryRun {
+		go a.ensureNft() // 缺依赖时后台自动安装并重新下发规则，不阻塞启动
+	}
+	log.Printf("QuizGate %s 已启动，监听 %s（demo=%v dryRun=%v）", appVersion, *listen, *demo, *dryRun)
+	srv := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	if err := srv.ListenAndServe(); err != nil && err != io.EOF {
+		log.Fatal(err)
+	}
+}
+
+// routes 汇总所有 HTTP 路由（测试也走这里）
+func (a *App) routes() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/state", a.handleState)
+	mux.HandleFunc("/api/push", a.handlePush)
+	mux.HandleFunc("/api/device/", a.handleDeviceAction)
+	mux.HandleFunc("/api/bank", a.handleBank)
+	mux.HandleFunc("/api/config", a.handleConfig)
+	mux.HandleFunc("/api/repair", a.handleRepair)
+	mux.HandleFunc("/api/quiz", a.handleQuiz)
+	mux.HandleFunc("/api/quiz/submit", a.handleSubmit)
+	mux.HandleFunc("/api/quiz/check", a.handleCheck)
+	mux.HandleFunc("/portal", a.handlePortal)
+	for _, p := range []string{"/generate_204", "/gen_204", "/hotspot-detect.html", "/connecttest.txt", "/ncsi.txt", "/canonical.html", "/success.txt"} {
+		mux.HandleFunc(p, a.handleProbe)
+	}
+	sub, err := fs.Sub(webFiles, "web")
+	if err != nil {
+		log.Fatal(err)
+	}
+	mux.Handle("/", http.FileServer(http.FS(sub)))
+	return mux
+}

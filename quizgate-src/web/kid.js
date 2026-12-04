@@ -1,0 +1,163 @@
+/* 孩子端答题页 */
+const $ = s => document.querySelector(s);
+const esc = (s = "") => String(s).replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+
+const params = new URLSearchParams(location.search);
+const PREVIEW = params.get("preview") === "1";
+const USE_DRAFT = params.get("draft") === "1";
+const card = $("#card");
+
+let quiz = null;
+let idx = 0;
+let answers = {};
+let wrongTries = 0;
+let locked = false;
+
+function fmtMin(sec) {
+  const m = Math.round(sec / 60);
+  return m >= 60 ? `${Math.floor(m / 60)} 小时${m % 60 ? " " + (m % 60) + " 分" : ""}` : `${m} 分钟`;
+}
+
+function boot() {
+  if (PREVIEW) $("#preview-tag").hidden = false;
+
+  if (USE_DRAFT && PREVIEW) {
+    try {
+      const d = JSON.parse(sessionStorage.getItem("qg-draft") || "null");
+      if (d && d.questions && d.questions.length) {
+        quiz = { state: "locked", device: d.device, minutes: d.minutes, questions: d.questions, preview: true };
+        return renderQuiz();
+      }
+    } catch (e) {}
+  }
+
+  fetch("/api/quiz" + location.search)
+    .then(r => r.json())
+    .then(data => {
+      quiz = data;
+      if (data.state === "locked") renderQuiz();
+      else if (data.state === "ok") renderOk(data);
+      else renderError(data.error || "没有找到你的设备");
+    })
+    .catch(() => renderError("网络好像还没通，刷新一下试试"));
+}
+
+function renderError(msg) {
+  card.innerHTML = `<div class="state-ok">
+    <div class="big">🌧️</div>
+    <h1>页面没打开</h1>
+    <p>${esc(msg)}</p>
+  </div>`;
+}
+
+function renderOk(d) {
+  const remain = d.remain || 0;
+  card.innerHTML = `<div class="state-ok">
+    <div class="big">🌈</div>
+    <h1>现在还可以放心玩</h1>
+    <p>${esc(d.device || "")} 的时间还没用完，不用做题。</p>
+    ${remain > 0 ? `<div class="remain">还能玩 <b>${Math.ceil(remain / 60)}</b> 分钟</div>` : ""}
+  </div>`;
+}
+
+function renderQuiz() {
+  idx = 0; answers = {}; wrongTries = 0;
+  drawQuestion();
+}
+
+function drawQuestion() {
+  const q = quiz.questions[idx];
+  const total = quiz.questions.length;
+  const dots = quiz.questions.map((_, i) =>
+    `<i class="${i < idx ? "done" : i === idx ? "now" : ""}"></i>`).join("");
+
+  card.innerHTML = `
+    <div class="top">
+      <div class="mascot">🦉</div>
+      <div>
+        <small>小管家 · 学习时间</small>
+        <strong>${esc(quiz.device || "这台设备")}</strong>
+      </div>
+      <span class="badge-time">时间到啦</span>
+    </div>
+    <h1>${idx === 0 ? "先做几道小题目吧" : "真棒，继续下一题"}</h1>
+    <p class="sub">答对全部 <b>${total}</b> 道题，就能再玩 <b>${quiz.minutes}</b> 分钟。</p>
+    <div class="dots">${dots}</div>
+    <div class="qtag">第 ${idx + 1} / ${total} 题 · ${esc(q.label || "")}</div>
+    ${q.visual ? `<div class="visual">${esc(q.visual)}</div>` : ""}
+    <p class="prompt">${esc(q.prompt)}</p>
+    <div class="opts cols-${q.options.length === 4 ? 2 : q.options.length === 3 ? 3 : 2}" id="opts">
+      ${q.options.map(o => `<button class="opt" data-v="${esc(o)}">${esc(o)}</button>`).join("")}
+    </div>
+    <div class="hint" id="hint">💡 ${esc(q.hint || "再想一想，你可以的")}</div>
+    <p class="foot">答完自动恢复上网，不用叫爸爸妈妈 🙌</p>`;
+
+  document.querySelectorAll("#opts .opt").forEach(btn => {
+    btn.addEventListener("click", () => pick(btn, q));
+  });
+}
+
+function pick(btn, q) {
+  if (locked) return;
+  locked = true;
+  const val = btn.dataset.v;
+  // 答案保存在路由器上，这里只问一句「对不对」
+  fetch("/api/quiz/check", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mac: params.get("mac") || quiz.mac || "", id: q.id, choice: val }),
+  }).then(r => r.json()).then(res => {
+    if (res.ok) {
+      btn.classList.add("right");
+      answers[q.id] = val;
+      setTimeout(() => {
+        locked = false;
+        idx++;
+        if (idx >= quiz.questions.length) submit();
+        else drawQuestion();
+      }, 420);
+    } else {
+      fail(btn);
+    }
+  }).catch(() => { locked = false; fail(btn); });
+}
+
+function fail(btn) {
+  locked = false;
+  wrongTries++;
+  btn.classList.add("wrong");
+  setTimeout(() => btn.classList.remove("wrong"), 380);
+  if (wrongTries >= 1) $("#hint").classList.add("on");
+}
+
+function submit() {
+  card.innerHTML = `<div class="loading"><div class="spinner"></div><p>小管家在检查答案…</p></div>`;
+  if (quiz.preview) return setTimeout(() => showDone(quiz.minutes), 500);
+
+  fetch("/api/quiz/submit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mac: params.get("mac") || quiz.mac || "", answers }),
+  }).then(r => r.json()).then(res => {
+    if (res.ok) showDone(res.minutes || quiz.minutes);
+    else renderError("有几道题还不对，回去再看一看吧");
+  }).catch(() => renderError("网络断开了，稍后再试"));
+}
+
+function showDone(minutes) {
+  card.innerHTML = `<div class="done">
+    <div class="big">🎉</div>
+    <h1>全部答对，太厉害了！</h1>
+    <p class="sub">${esc(quiz.device || "这台设备")}的上网时间已恢复。</p>
+    <div class="timer-pill">可以继续玩 <b>${minutes}</b> 分钟</div>
+    <button class="btn-play" id="play">开始玩 ▶</button>
+    <p class="foot">到时间还会再来找你做小题目的 🙂</p>
+  </div>`;
+  $("#play").addEventListener("click", () => {
+    if (PREVIEW) { window.location.href = "/portal?preview=1&draft=1"; return; }
+    // 回到正常浏览：先试首页，失败就停在这里
+    window.location.href = "http://connect.rom.miui.com/generate_204";
+  });
+}
+
+boot();
