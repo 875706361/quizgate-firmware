@@ -29,6 +29,13 @@ jobs:
       - name: Clone Lean OpenWrt
         run: git clone --depth 1 https://github.com/coolsnowwolf/lede.git lede
 
+      - name: Trim kernel for 4MB partition
+        run: |
+          # R3G 的 kernel 分区只有 4MB，Lean 默认带 DEBUG_INFO 会把内核撑到 4.3MB+
+          cfg=lede/target/linux/ramips/mt7621/config-6.18
+          sed -i 's/^CONFIG_DEBUG_INFO=y/# CONFIG_DEBUG_INFO is not set/' "$cfg"
+          grep -n 'DEBUG_INFO' "$cfg"
+
       - uses: actions/setup-go@v5
         with:
           go-version-file: quizgate-src/go.mod
