@@ -97,8 +97,9 @@ jobs:
       - name: Upload firmware
         uses: actions/upload-artifact@v4
         with:
-          name: r3g-sysupgrade
+          name: r3g-all-images
           path: |
-            lede/bin/targets/ramips/mt7621/*sysupgrade.bin
+            lede/bin/targets/ramips/mt7621/*.bin
             lede/bin/targets/ramips/mt7621/*.manifest
+            lede/bin/targets/ramips/mt7621/profiles.json
           retention-days: 7
