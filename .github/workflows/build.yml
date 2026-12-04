@@ -27,14 +27,23 @@ jobs:
             libelf-dev python3 rsync unzip zlib1g-dev file wget
 
       - name: Clone Lean OpenWrt
-        run: git clone --depth 1 https://github.com/coolsnowwolf/lede.git lede
+        run: |
+          # 固定到 2026-10-01：Lean 最后一个 ramips 默认 5.10 内核的快照。
+          # 之后 Lean 把 ramips 切到 6.18，内核 4.36MB，装不进 R3G 的 4MB kernel 分区。
+          git clone --depth 1 https://github.com/coolsnowwolf/lede.git lede
+          cd lede
+          git fetch --depth 1 origin 6248ca158b90d640ece2c1a56c392cb0c430b665
+          git checkout -q FETCH_HEAD
+          grep -n 'KERNEL_PATCHVER' target/linux/ramips/Makefile
 
       - name: Trim kernel for 4MB partition
         run: |
           # R3G 的 kernel 分区只有 4MB，Lean 默认带 DEBUG_INFO 会把内核撑到 4.3MB+
-          cfg=lede/target/linux/ramips/mt7621/config-6.18
-          sed -i 's/^CONFIG_DEBUG_INFO=y/# CONFIG_DEBUG_INFO is not set/' "$cfg"
-          grep -n 'DEBUG_INFO' "$cfg"
+          for cfg in lede/target/linux/ramips/mt7621/config-6.18 lede/target/linux/ramips/mt7621/config-5.10; do
+            [ -f "$cfg" ] || continue
+            sed -i 's/^CONFIG_DEBUG_INFO=y/# CONFIG_DEBUG_INFO is not set/' "$cfg"
+            grep -n 'DEBUG_INFO' "$cfg" || true
+          done
 
       - uses: actions/setup-go@v5
         with:
