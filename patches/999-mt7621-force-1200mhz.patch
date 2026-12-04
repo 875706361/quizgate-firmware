@@ -1,0 +1,53 @@
+--- a/arch/mips/ralink/mt7621.c
++++ b/arch/mips/ralink/mt7621.c
+@@ -9,6 +9,7 @@
+ #include <linux/init.h>
+ #include <linux/slab.h>
+ #include <linux/sys_soc.h>
++#include <linux/delay.h>
+ #include <linux/clk.h>
+ #include <linux/clkdev.h>
+ #include <linux/clk-provider.h>
+@@ -148,6 +149,42 @@
+ 	syscfg = rt_sysc_r32(SYSC_REG_SYSTEM_CONFIG0);
+ 	xtal_sel = (syscfg >> XTAL_MODE_SEL_SHIFT) & XTAL_MODE_SEL_MASK;
+ 
++	/*
++	 * QuizGate: 把 CPU PLL 超频到 1200MHz。
++	 * 20MHz: 60*20=1200；40MHz: 60*40/2=1200；25MHz: 48*25=1200。
++	 * 顺序：切晶振 → 写 PLL → 切回 PLL。
++	 */
++	{
++		u32 oc_prediv, oc_fbdiv, oc_val;
++
++		if (xtal_sel <= 2) {
++			oc_prediv = 0; oc_fbdiv = 59;
++		} else if (xtal_sel <= 5) {
++			oc_prediv = 1; oc_fbdiv = 59;
++		} else {
++			oc_prediv = 0; oc_fbdiv = 47;
++		}
++
++		rt_sysc_m32(CPU_CLK_SEL_MASK << CPU_CLK_SEL_SHIFT,
++			    2u << CPU_CLK_SEL_SHIFT, SYSC_REG_CLKCFG0);
++		udelay(10);
++
++		oc_val = rt_memc_r32(MEMC_REG_CPU_PLL);
++		oc_val &= ~((CPU_PLL_PREDIV_MASK << CPU_PLL_PREDIV_SHIFT) |
++			    (CPU_PLL_FBDIV_MASK << CPU_PLL_FBDIV_SHIFT));
++		oc_val |= (oc_prediv << CPU_PLL_PREDIV_SHIFT) |
++			  (oc_fbdiv << CPU_PLL_FBDIV_SHIFT);
++		rt_memc_w32(oc_val, MEMC_REG_CPU_PLL);
++		udelay(100);
++
++		rt_sysc_m32(CPU_CLK_SEL_MASK << CPU_CLK_SEL_SHIFT,
++			    1u << CPU_CLK_SEL_SHIFT, SYSC_REG_CLKCFG0);
++		udelay(10);
++
++		pr_info("mt7621: QuizGate overclock CPU PLL to 1200MHz (xtal_sel=%u fbdiv=%u prediv=%u)\n",
++			xtal_sel, oc_fbdiv, oc_prediv);
++	}
++
+ 	clkcfg = rt_sysc_r32(SYSC_REG_CLKCFG0);
+ 	clk_sel = (clkcfg >> CPU_CLK_SEL_SHIFT) & CPU_CLK_SEL_MASK;
+ 

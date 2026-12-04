@@ -1,0 +1,21 @@
+#!/bin/sh /etc/rc.common
+# 主题自愈：LuCI 配置指向的主题目录不存在时（换固件/保留配置常见），切回 bootstrap
+START=19
+
+check() {
+	theme=$(uci -q get luci.main.mediaurlbase)
+	[ -n "$theme" ] || theme="/luci-static/bootstrap"
+	case "$theme" in
+		/luci-static/*) sub="${theme#/luci-static/}" ;;
+		*) sub="" ;;
+	esac
+	if [ -z "$sub" ] || [ ! -d "/www/luci-static/$sub" ]; then
+		uci -q set luci.main.mediaurlbase='/luci-static/bootstrap'
+		uci -q commit luci
+		rm -rf /tmp/luci-* 2>/dev/null
+		logger -t quizgate "LuCI 主题 ${theme} 不存在，已切回 bootstrap"
+	fi
+}
+
+boot() { check; }
+start() { check; }

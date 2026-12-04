@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.3.1"
+var appVersion = "1.4.0"
 
 const nftTable = "quizgate"
 

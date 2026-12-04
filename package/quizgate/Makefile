@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=quizgate
-PKG_VERSION:=1.3.1
+PKG_VERSION:=1.4.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=QuizGate
@@ -40,6 +40,8 @@ define Package/quizgate/install
 	$(INSTALL_CONF) ./files/quizgate.config $(1)/etc/config/quizgate
 	$(INSTALL_DATA) ./files/config.json $(1)/etc/quizgate/config.json
 	ln -sf ../init.d/quizgate $(1)/etc/rc.d/S95quizgate
+	$(INSTALL_BIN) ./files/luci-theme-guard $(1)/etc/init.d/luci-theme-guard
+	ln -sf ../init.d/luci-theme-guard $(1)/etc/rc.d/S19luci-theme-guard
 	$(INSTALL_BIN) ./files/95-quizgate $(1)/etc/uci-defaults/95-quizgate
 	$(INSTALL_BIN) ./files/98-quizgate-wifi $(1)/etc/uci-defaults/98-quizgate-wifi
 	$(INSTALL_BIN) ./files/99-quizgate-lan $(1)/etc/uci-defaults/99-quizgate-lan

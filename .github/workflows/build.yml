@@ -63,9 +63,15 @@ jobs:
           cp -r package/quizgate/files/. lede/package/quizgate/files/
           cd quizgate-src
           GOOS=linux GOARCH=mipsle GOMIPS=softfloat CGO_ENABLED=0 \
-            go build -trimpath -ldflags "-s -w -X main.appVersion=1.3.1" \
+            go build -trimpath -ldflags "-s -w -X main.appVersion=1.4.0" \
             -o ../lede/package/quizgate/files/quizgate-mipsel_24kc .
           file ../lede/package/quizgate/files/quizgate-mipsel_24kc
+
+      - name: Apply overclock patch
+        run: |
+          ls -l patches/
+          cp patches/999-mt7621-force-1200mhz.patch lede/target/linux/ramips/patches-5.10/
+          ls -l lede/target/linux/ramips/patches-5.10/ | tail -3
 
       - name: Feeds update / install
         run: |
