@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.1.0"
+var appVersion = "1.2.0"
 
 const nftTable = "quizgate"
 
@@ -64,6 +64,7 @@ type Device struct {
 	UsedSec     int        `json:"usedSec"`
 	Round       int        `json:"round"`
 	Passed      int        `json:"passed"`
+	Correct     int        `json:"correct"`
 	Attempts    int        `json:"attempts"`
 	Blocked     bool       `json:"blocked"`
 	QuizPending bool       `json:"quizPending"`
@@ -763,6 +764,7 @@ type deviceView struct {
 	RandCount    int       `json:"randCount"`
 	Round        int       `json:"round"`
 	Passed       int       `json:"passed"`
+	Correct      int       `json:"correct"`
 	Questions    int       `json:"questions"`
 	Blocked      bool      `json:"blocked"`
 	Ignored      bool      `json:"ignored"`
@@ -869,7 +871,7 @@ func policyLevel(p *Policy) string {
 func (a *App) view(d *Device) deviceView {
 	v := deviceView{
 		MAC: d.MAC, IP: d.IP, Host: d.Host, Online: a.deviceOnline(d),
-		UsedSec: d.UsedSec, Round: d.Round, Passed: d.Passed,
+		UsedSec: d.UsedSec, Round: d.Round, Passed: d.Passed, Correct: d.Correct,
 		Blocked: d.Blocked, Ignored: d.Ignored, UnlockUntil: d.UnlockUntil, LastSeen: d.LastSeen,
 	}
 	if d.Policy != nil {
@@ -1337,6 +1339,7 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	d.LastBytes = 0
 	d.Round++
 	d.Passed++
+	d.Correct += len(qs)
 	d.Attempts = 0
 	a.setBlocked(d.IP, false)
 	a.addLog("pass", fmt.Sprintf("%s 全部答对，解锁并重新计时 %d 分钟", a.name(d), d.Policy.Minutes))
@@ -1404,8 +1407,11 @@ func main() {
 			}
 		}
 		a.state.Devices["A4:CF:12:8E:31:07"].Passed = 3
+		a.state.Devices["A4:CF:12:8E:31:07"].Correct = 14
 		a.state.Devices["7C:8B:CA:44:19:E2"].Passed = 2
+		a.state.Devices["7C:8B:CA:44:19:E2"].Correct = 8
 		a.state.Devices["F0:18:98:AE:55:12"].Passed = 1
+		a.state.Devices["F0:18:98:AE:55:12"].Correct = 5
 		a.state.Devices["A4:CF:12:8E:31:07"].Policy = &Policy{Minutes: 30, Level: "k", Questions: genBank("k", []string{"count", "add", "compare", "shape"}, 4), PushedAt: time.Now()}
 		a.state.Devices["7C:8B:CA:44:19:E2"].Policy = &Policy{Minutes: 30, Level: "k", Questions: genBank("k", []string{"count", "sub", "pattern", "compare"}, 4), PushedAt: time.Now()}
 		for _, dd := range demoDevices {

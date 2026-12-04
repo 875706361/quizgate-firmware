@@ -320,3 +320,43 @@ input{font:inherit}
   .bank-grid{grid-template-columns:1fr}
   .topbar h1{font-size:22px}
 }
+
+@media (max-width:560px){
+  .sidebar{padding:12px 14px;gap:12px}
+  .brand-mark{width:36px;height:36px;border-radius:11px;font-size:19px}
+  .brand-text strong{font-size:15px}
+  .brand-text span{display:none}
+  .nav-item{padding:8px 10px;font-size:13.5px;gap:7px}
+  .nav-item svg{width:17px;height:17px}
+  .main{padding:16px 13px 60px}
+  .topbar{flex-wrap:wrap;gap:10px;margin-bottom:16px}
+  .topbar h1{font-size:20px}
+  #page-sub{font-size:12px;line-height:1.45}
+  .topbar-right{margin-left:auto}
+  .stats{grid-template-columns:repeat(2,1fr);gap:9px;margin-bottom:18px}
+  .stat{padding:11px 12px;gap:9px;border-radius:14px}
+  .stat-icon{width:34px;height:34px;border-radius:10px;font-size:17px}
+  .stat strong{font-size:20px}
+  .stat-label{font-size:11.5px}
+  .device-grid{gap:11px}
+  .device{padding:13px;border-radius:16px}
+  .device-top{gap:10px;margin-bottom:10px}
+  .device-top>div:nth-child(2){min-width:0;flex:1}
+  .device-name{font-size:14.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .chip-status{flex:none;font-size:10.5px;padding:3px 8px}
+  .device-ip{font-size:11px}
+  .device-body{gap:12px}
+  .ring{width:66px;height:66px}
+  .device-actions{gap:6px;margin-top:12px;padding-top:11px;flex-wrap:wrap}
+  .device-actions .btn{flex:1 1 calc(50% - 6px);min-width:0;padding:9px 8px;font-size:12.5px;justify-content:center}
+  .drawer{width:100%;max-width:none;border-radius:20px 20px 0 0}
+  .drawer-head{padding:16px 16px 12px}
+  .drawer-head h2{font-size:18px}
+  .drawer-body{padding:10px 16px 22px;gap:10px}
+  .drawer-foot{padding:10px 16px 14px}
+  .pick-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  .pick{min-height:96px;padding:9px;border-radius:11px}
+  .pick .q{font-size:12px}
+  .type-chip{font-size:11.5px;padding:5px 9px}
+  .toast{max-width:90vw;bottom:18px}
+}
