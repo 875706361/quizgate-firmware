@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.0.0"
+var appVersion = "1.1.0"
 
 const nftTable = "quizgate"
 
@@ -50,25 +50,29 @@ type Question struct {
 type Policy struct {
 	Minutes   int        `json:"minutes"`
 	Level     string     `json:"level"`
-	Questions []Question `json:"questions"`
+	Random    bool       `json:"random"`
+	RandCount int        `json:"randCount"`
+	Questions []Question `json:"questions,omitempty"`
 	PushedAt  time.Time  `json:"pushedAt"`
 }
 
 type Device struct {
-	MAC         string    `json:"mac"`
-	IP          string    `json:"ip"`
-	Host        string    `json:"host"`
-	Policy      *Policy   `json:"policy,omitempty"`
-	UsedSec     int       `json:"usedSec"`
-	Round       int       `json:"round"`
-	Passed      int       `json:"passed"`
-	Attempts    int       `json:"attempts"`
-	Blocked     bool      `json:"blocked"`
-	QuizPending bool      `json:"quizPending"`
-	Ignored     bool      `json:"ignored"`
-	LastSeen    time.Time `json:"lastSeen"`
-	UnlockUntil time.Time `json:"unlockUntil"`
-	LastBytes   uint64    `json:"lastBytes"`
+	MAC         string     `json:"mac"`
+	IP          string     `json:"ip"`
+	Host        string     `json:"host"`
+	Policy      *Policy    `json:"policy,omitempty"`
+	UsedSec     int        `json:"usedSec"`
+	Round       int        `json:"round"`
+	Passed      int        `json:"passed"`
+	Attempts    int        `json:"attempts"`
+	Blocked     bool       `json:"blocked"`
+	QuizPending bool       `json:"quizPending"`
+	Ignored     bool       `json:"ignored"`
+	LastSeen    time.Time  `json:"lastSeen"`
+	UnlockUntil time.Time  `json:"unlockUntil"`
+	LastBytes   uint64     `json:"lastBytes"`
+	Quiz        []Question `json:"quiz,omitempty"`
+	QuizAt      time.Time  `json:"quizAt"`
 }
 
 type LogEntry struct {
@@ -567,6 +571,9 @@ func (a *App) refreshDevices() {
 			d.LastSeen = time.Now()
 		}
 	}
+	// 合并同一台设备因 MAC 变化产生的重复条目
+	a.mergeByHost()
+
 	// ARP / 邻居表补充在线状态
 	if a.cfg.LAN != "" {
 		if out, err := exec.Command("ip", "neigh", "show", "dev", a.cfg.LAN).Output(); err == nil {
@@ -716,6 +723,8 @@ func (a *App) tick() {
 			d.Blocked = true
 			d.QuizPending = true
 			a.setBlocked(d.IP, true)
+			d.Quiz = a.newQuizFor(d.Policy)
+			d.QuizAt = time.Now()
 			a.addLog("lock", fmt.Sprintf("%s 使用满 %d 分钟，已断网，等待答题", a.name(d), d.Policy.Minutes))
 		}
 	}
@@ -750,6 +759,8 @@ type deviceView struct {
 	RemainingSec int       `json:"remainingSec"`
 	Minutes      int       `json:"minutes"`
 	Level        string    `json:"level"`
+	Mode         string    `json:"mode"`
+	RandCount    int       `json:"randCount"`
 	Round        int       `json:"round"`
 	Passed       int       `json:"passed"`
 	Questions    int       `json:"questions"`
@@ -757,6 +768,89 @@ type deviceView struct {
 	Ignored      bool      `json:"ignored"`
 	UnlockUntil  time.Time `json:"unlockUntil"`
 	LastSeen     time.Time `json:"lastSeen"`
+}
+
+func policyCount(p *Policy) int {
+	if p == nil {
+		return 0
+	}
+	if p.Random {
+		if p.RandCount < 1 {
+			return 5
+		}
+		return p.RandCount
+	}
+	return len(p.Questions)
+}
+
+// newQuizFor 生成本轮题目：随机模式每次重新抽，手动模式用家长选好的
+func (a *App) newQuizFor(p *Policy) []Question {
+	if p == nil {
+		return nil
+	}
+	if p.Random {
+		n := p.RandCount
+		if n < 1 {
+			n = 5
+		}
+		return genBank(normLevel(p.Level), nil, n)
+	}
+	return append([]Question(nil), p.Questions...)
+}
+
+// quizQuestions 返回当前这一轮的题目
+func quizQuestions(d *Device) []Question {
+	if len(d.Quiz) > 0 {
+		return d.Quiz
+	}
+	if d.Policy != nil {
+		return d.Policy.Questions
+	}
+	return nil
+}
+
+// mergeByHost 处理手机重连后 MAC 变化（私有 Wi-Fi 地址）导致的重复设备
+func (a *App) mergeByHost() {
+	groups := map[string][]*Device{}
+	for _, d := range a.state.Devices {
+		h := strings.ToLower(strings.TrimSpace(d.Host))
+		if h == "" || h == "*" {
+			continue
+		}
+		groups[h] = append(groups[h], d)
+	}
+	for _, list := range groups {
+		if len(list) < 2 {
+			continue
+		}
+		sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.After(list[j].LastSeen) })
+		keep := list[0]
+		keep.Ignored = false
+		for _, o := range list[1:] {
+			if o.Policy != nil && keep.Policy == nil {
+				keep.Policy = o.Policy
+				keep.UsedSec = o.UsedSec
+				keep.Blocked = o.Blocked
+				keep.QuizPending = o.QuizPending
+				keep.Quiz = o.Quiz
+				keep.QuizAt = o.QuizAt
+				o.Policy = nil
+				o.Blocked = false
+				o.QuizPending = false
+				o.Quiz = nil
+				if keep.IP != "" {
+					a.setBlocked(keep.IP, keep.Blocked)
+				}
+			}
+			o.Ignored = true
+		}
+	}
+	// 清理 7 天没出现、也没规则的僵尸条目
+	for mac, d := range a.state.Devices {
+		if d.Policy == nil && time.Since(d.LastSeen) > 7*24*time.Hour {
+			delete(a.state.Devices, mac)
+		}
+	}
 }
 
 func policyLevel(p *Policy) string {
@@ -781,7 +875,13 @@ func (a *App) view(d *Device) deviceView {
 	if d.Policy != nil {
 		v.Minutes = d.Policy.Minutes
 		v.Level = policyLevel(d.Policy)
-		v.Questions = len(d.Policy.Questions)
+		v.Questions = policyCount(d.Policy)
+		if d.Policy.Random {
+			v.Mode = "random"
+		} else {
+			v.Mode = "manual"
+		}
+		v.RandCount = d.Policy.RandCount
 		v.BudgetSec = d.Policy.Minutes * 60
 		v.RemainingSec = v.BudgetSec - d.UsedSec
 		if v.RemainingSec < 0 {
@@ -816,6 +916,9 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 	defer a.mu.Unlock()
 	views := make([]deviceView, 0, len(a.state.Devices))
 	for _, d := range a.state.Devices {
+		if d.Ignored {
+			continue
+		}
 		views = append(views, a.view(d))
 	}
 	sort.Slice(views, func(i, j int) bool {
@@ -836,6 +939,9 @@ func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MAC       string     `json:"mac"`
 		Minutes   int        `json:"minutes"`
+		Level     string     `json:"level"`
+		Random    bool       `json:"random"`
+		Count     int        `json:"count"`
 		Questions []Question `json:"questions"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -846,21 +952,36 @@ func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "时长需在 1~480 分钟之间"})
 		return
 	}
-	if len(req.Questions) < 1 || len(req.Questions) > 10 {
-		writeJSON(w, 400, map[string]string{"error": "请选择 1~10 道题目"})
-		return
-	}
-	for i, q := range req.Questions {
-		if q.Prompt == "" || len(q.Options) < 2 || q.Answer == "" {
-			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("第 %d 题内容不完整", i+1)})
+
+	if req.Random {
+		if req.Count < 1 {
+			req.Count = 5
+		}
+		if req.Count > 10 {
+			writeJSON(w, 400, map[string]string{"error": "随机题目数量需在 1~10 之间"})
 			return
 		}
-		if !contains(q.Options, q.Answer) {
-			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("第 %d 题的答案不在选项里", i+1)})
+		req.Level = normLevel(req.Level)
+		req.Questions = nil
+	} else {
+		if len(req.Questions) < 1 || len(req.Questions) > 6 {
+			writeJSON(w, 400, map[string]string{"error": "请选择 1~6 道题目"})
 			return
 		}
-		req.Questions[i].Label = typeLabel(q.Type)
-		req.Questions[i].Level = typeLevel(q.Type)
+		for i, q := range req.Questions {
+			if q.Prompt == "" || len(q.Options) < 2 || q.Answer == "" {
+				writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("第 %d 题内容不完整", i+1)})
+				return
+			}
+			if !contains(q.Options, q.Answer) {
+				writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("第 %d 题的答案不在选项里", i+1)})
+				return
+			}
+			req.Questions[i].Label = typeLabel(q.Type)
+			req.Questions[i].Level = typeLevel(q.Type)
+		}
+		req.Level = typeLevel(req.Questions[0].Type)
+		req.Count = len(req.Questions)
 	}
 
 	a.mu.Lock()
@@ -870,16 +991,24 @@ func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "设备不存在"})
 		return
 	}
-	d.Policy = &Policy{Minutes: req.Minutes, Level: req.Questions[0].Level, Questions: req.Questions, PushedAt: time.Now()}
+	d.Policy = &Policy{
+		Minutes: req.Minutes, Level: req.Level, Random: req.Random,
+		RandCount: req.Count, Questions: req.Questions, PushedAt: time.Now(),
+	}
 	d.UsedSec = 0
 	d.Blocked = false
 	d.QuizPending = false
+	d.Quiz = nil
 	d.UnlockUntil = time.Time{}
 	if d.Round == 0 {
 		d.Round = 1
 	}
 	a.setBlocked(d.IP, false)
-	a.addLog("push", fmt.Sprintf("已向 %s 推送规则：每使用 %d 分钟答 %d 道题", a.name(d), req.Minutes, len(req.Questions)))
+	mode := fmt.Sprintf("%d 道题", req.Count)
+	if req.Random {
+		mode = fmt.Sprintf("随机 %d 道题", req.Count)
+	}
+	a.addLog("push", fmt.Sprintf("已向 %s 推送规则：每使用 %d 分钟答 %s", a.name(d), req.Minutes, mode))
 	_ = a.save()
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "device": a.view(d)})
 }
@@ -923,6 +1052,8 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		d.Blocked = true
 		d.QuizPending = true
 		d.UsedSec = d.Policy.Minutes * 60
+		d.Quiz = a.newQuizFor(d.Policy)
+		d.QuizAt = time.Now()
 		a.setBlocked(d.IP, true)
 		a.addLog("lock", fmt.Sprintf("家长手动断网：%s", a.name(d)))
 	case "unlock":
@@ -1115,13 +1246,25 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	qs := quizQuestions(d)
+	if d.Blocked || d.QuizPending {
+		if len(qs) == 0 {
+			d.Quiz = a.newQuizFor(d.Policy)
+			d.QuizAt = time.Now()
+			qs = d.Quiz
+			_ = a.save()
+		}
+	} else if preview {
+		qs = a.newQuizFor(d.Policy)
+	}
 	writeJSON(w, 200, map[string]interface{}{
 		"state":     "locked",
 		"mac":       d.MAC,
 		"device":    a.name(d),
 		"minutes":   d.Policy.Minutes,
 		"round":     d.Round,
-		"questions": publicQuestions(d.Policy.Questions),
+		"random":    d.Policy.Random,
+		"questions": publicQuestions(qs),
 		"preview":   preview,
 	})
 }
@@ -1144,7 +1287,7 @@ func (a *App) handleCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "没有答题任务"})
 		return
 	}
-	for _, q := range d.Policy.Questions {
+	for _, q := range quizQuestions(d) {
 		if q.ID == req.ID {
 			ok := req.Choice == q.Answer
 			writeJSON(w, 200, map[string]interface{}{"ok": ok})
@@ -1170,24 +1313,26 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "设备没有答题任务"})
 		return
 	}
+	qs := quizQuestions(d)
 	correct := 0
 	wrong := []string{}
-	for _, q := range d.Policy.Questions {
+	for _, q := range qs {
 		if req.Answers[q.ID] == q.Answer {
 			correct++
 		} else {
 			wrong = append(wrong, q.ID)
 		}
 	}
-	if correct != len(d.Policy.Questions) {
+	if correct != len(qs) {
 		d.Attempts++
-		a.addLog("fail", fmt.Sprintf("%s 答对 %d/%d 题，继续作答", a.name(d), correct, len(d.Policy.Questions)))
+		a.addLog("fail", fmt.Sprintf("%s 答对 %d/%d 题，继续作答", a.name(d), correct, len(qs)))
 		_ = a.save()
-		writeJSON(w, 200, map[string]interface{}{"ok": false, "correct": correct, "total": len(d.Policy.Questions), "wrong": wrong})
+		writeJSON(w, 200, map[string]interface{}{"ok": false, "correct": correct, "total": len(qs), "wrong": wrong})
 		return
 	}
 	d.Blocked = false
 	d.QuizPending = false
+	d.Quiz = nil
 	d.UsedSec = 0
 	d.LastBytes = 0
 	d.Round++

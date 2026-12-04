@@ -245,6 +245,18 @@ uci set quizgate.main.enabled='1'
     <section class="step">
       <div class="step-title"><span class="step-no">2</span> 先挑题目（孩子看到的就是这些）</div>
       <div class="level-tabs" id="pick-levels"></div>
+      <div class="mode-row" id="mode-row">
+        <button class="mode-btn active" data-mode="random">🎲 随机出题</button>
+        <button class="mode-btn" data-mode="manual">✋ 自己挑题</button>
+      </div>
+      <div class="count-row" id="count-row">
+        <span class="count-label">每次随机</span>
+        <button class="count-chip" data-count="3">3 题</button>
+        <button class="count-chip active" data-count="5">5 题</button>
+        <button class="count-chip" data-count="8">8 题</button>
+        <button class="count-chip" data-count="10">10 题</button>
+      </div>
+      <p class="pick-tip" id="pick-tip"></p>
       <div class="type-row" id="type-row"></div>
       <div class="bank-toolbar">
         <span class="muted small" id="bank-count">已选 0 题</span>

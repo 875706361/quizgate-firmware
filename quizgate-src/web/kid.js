@@ -153,10 +153,12 @@ function showDone(minutes) {
     <button class="btn-play" id="play">开始玩 ▶</button>
     <p class="foot">到时间还会再来找你做小题目的 🙂</p>
   </div>`;
+  // 答题页通常由系统的「登录网络」窗口打开，关闭后会回到孩子原来用的 App
+  setTimeout(() => { try { window.close(); } catch (e) {} }, 1600);
   $("#play").addEventListener("click", () => {
     if (PREVIEW) { window.location.href = "/portal?preview=1&draft=1"; return; }
-    // 回到正常浏览：先试首页，失败就停在这里
-    window.location.href = "http://connect.rom.miui.com/generate_204";
+    try { window.close(); } catch (e) {}
+    setTimeout(() => { window.location.href = "http://connect.rom.miui.com/generate_204"; }, 150);
   });
 }
 

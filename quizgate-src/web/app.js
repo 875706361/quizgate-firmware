@@ -9,6 +9,8 @@ const state = {
   drawerMac: null,
   minutes: 30,
   level: "k",
+  mode: "random",
+  count: 5,
   typesByLevel: { k: new Set(), p: new Set() },
   prefsLoaded: false,
   selected: [],
@@ -166,7 +168,11 @@ function renderDevices() {
     grid.innerHTML = `<div class="tip-card"><div class="tip-emoji">🔌</div><div><strong>还没有发现设备</strong><p>请确认路由器 DHCP 租约可读，或稍等十几秒，连上 Wi-Fi 的手机/平板会自动出现在这里。</p></div></div>`;
     return;
   }
-  grid.innerHTML = state.devices.map(d => {
+  const list = [...state.devices].sort((a, b) =>
+    (b.blocked ? 1 : 0) - (a.blocked ? 1 : 0) ||
+    (b.online ? 1 : 0) - (a.online ? 1 : 0) ||
+    b.usedSec - a.usedSec);
+  grid.innerHTML = list.map(d => {
     const managed = d.status !== "free";
     const pct = d.budgetSec ? d.usedSec / d.budgetSec : 0;
     const locked = d.blocked;
@@ -192,7 +198,7 @@ function renderDevices() {
         <div class="device-facts">
           ${managed ? `
             <div class="fact"><span class="k">已用</span><span>${fmtMin(d.usedSec)} / ${d.minutes} 分钟</span></div>
-            <div class="fact"><span class="k">规则</span><span>${levelName(d.level)} · 每 ${d.minutes} 分钟答 ${d.questions} 题</span></div>
+            <div class="fact"><span class="k">规则</span><span>${levelName(d.level)} · 每 ${d.minutes} 分钟${d.mode === "random" ? `随机 ${d.randCount} 题` : `答 ${d.questions} 题`}</span></div>
             <div class="fact"><span class="k">通过</span><span>${d.passed} 次答题 · 第 ${d.round} 轮</span></div>
           ` : `
             <div class="fact"><span class="k">状态</span><b>自由上网</b></div>
@@ -205,7 +211,7 @@ function renderDevices() {
         <button class="btn ${locked ? "ghost" : "primary"}" data-act="push" data-mac="${d.mac}">${managed ? "修改规则" : "设置题目并推送"}</button>
         ${managed ? `<button class="btn ghost" data-act="unlock" data-mac="${d.mac}">临时解锁</button>` : ""}
         ${managed && !locked ? `<button class="btn ghost" data-act="lock" data-mac="${d.mac}">立即断网</button>` : ""}
-        ${locked ? `<button class="btn danger" data-act="reset" data-mac="${d.mac}">取消管控</button>` : ""}
+        ${managed ? `<button class="btn danger" data-act="reset" data-mac="${d.mac}">取消管控</button>` : ""}
       </div>
     </article>`;
   }).join("");
@@ -347,6 +353,8 @@ function openDrawer(mac) {
   state.drawerMac = mac;
   state.minutes = d.minutes || state.config.defaultMinutes || 30;
   state.level = d.level === "p" ? "p" : (state.config.level === "p" ? "p" : "k");
+  state.mode = d.mode === "manual" ? "manual" : "random";
+  state.count = d.randCount || 5;
   state.selected = [];
   $("#drawer-device").textContent = d.host || d.ip;
 
@@ -356,6 +364,7 @@ function openDrawer(mac) {
   $("#custom-min-wrap").classList.toggle("hidden", !$$("#minute-chips .chip").some(c => c.classList.contains("active") && c.dataset.min === "custom"));
   updateMinuteNote();
 
+  renderModeRow();
   renderTypeRow();
   loadBank();
   renderSummary();
@@ -372,10 +381,20 @@ function closeDrawer() {
 }
 
 function updateMinuteNote() {
-  const n = state.selected.length;
+  const n = state.mode === "random" ? state.count : state.selected.length;
+  const what = state.mode === "random" ? `随机 ${n} 道${LEVELS[state.level].name}题` : `${n} 道${LEVELS[state.level].name}题`;
   $("#minute-note").textContent = n
-    ? `孩子每使用 ${state.minutes} 分钟，就被断网并要求答对 ${n} 道${LEVELS[state.level].name}题目；答完自动恢复，重新计时。`
+    ? `孩子每使用 ${state.minutes} 分钟，就被断网并要求答对 ${what}；答完自动恢复，重新计时。`
     : `孩子每使用 ${state.minutes} 分钟，就会被断网；下面挑的题目会出现在他手机上。`;
+}
+
+function renderModeRow() {
+  $$("#mode-row .mode-btn").forEach(b => b.classList.toggle("active", b.dataset.mode === state.mode));
+  $("#count-row").classList.toggle("hidden", state.mode !== "random");
+  $$("#count-row .count-chip").forEach(b => b.classList.toggle("active", Number(b.dataset.count) === state.count));
+  $("#pick-tip").textContent = state.mode === "random"
+    ? `每次锁定时从${LEVELS[state.level].name}题库里重新随机抽 ${state.count} 道，孩子每次做的都不一样`
+    : "勾选要推送到这台设备的题目，孩子看到的就是这几道";
 }
 
 function renderTypeRow() {
@@ -388,9 +407,9 @@ function renderTypeRow() {
   $$("#type-row .type-chip").forEach(b => b.addEventListener("click", () => toggleType(b.dataset.type)));
 }
 
-function questionCard(q, checked) {
-  return `<div class="pick ${checked ? "on" : ""}" data-id="${q.id}">
-    <span class="check">${checked ? "✓" : ""}</span>
+function questionCard(q, checked, sample) {
+  return `<div class="pick ${checked ? "on" : ""} ${sample ? "sample" : ""}" data-id="${q.id}">
+    <span class="check">${sample ? "🎲" : (checked ? "✓" : "")}</span>
     <span class="tag">${esc(typeLabel(q.type))}</span>
     ${q.visual ? `<span class="vis">${esc(q.visual)}</span>` : ""}
     <span class="q">${esc(q.prompt)}</span>
@@ -398,10 +417,16 @@ function questionCard(q, checked) {
 }
 
 function renderPickGrid() {
+  if (state.mode === "random") {
+    const show = state.pool.slice(0, 6);
+    $("#pick-grid").innerHTML = show.map(q => questionCard(q, false, true)).join("");
+    $("#bank-count").textContent = `随机 ${state.count} 题 · ${LEVELS[state.level].name}`;
+    return;
+  }
   const selectedIds = new Set(state.selected.map(q => q.id));
   const pool = state.pool.filter(q => !selectedIds.has(q.id));
   const show = [...state.selected, ...pool].slice(0, 6);
-  $("#pick-grid").innerHTML = show.map(q => questionCard(q, selectedIds.has(q.id))).join("");
+  $("#pick-grid").innerHTML = show.map(q => questionCard(q, selectedIds.has(q.id), false)).join("");
   $("#bank-count").textContent = `已选 ${state.selected.length} 题 · ${LEVELS[state.level].name}`;
   $$("#pick-grid .pick").forEach(card => card.addEventListener("click", () => {
     const q = show.find(x => x.id === card.dataset.id);
@@ -416,31 +441,39 @@ function renderPickGrid() {
   }));
 }
 
+function quizCount() {
+  return state.mode === "random" ? state.count : state.selected.length;
+}
+
 function renderSummary() {
   const d = state.devices.find(x => x.mac === state.drawerMac);
+  const modeText = state.mode === "random"
+    ? `随机 ${state.count} 道（每次锁定重新抽）`
+    : `手动挑选 ${state.selected.length} 道`;
   $("#summary").innerHTML = `
     <div class="row"><span>设备</span><b>${esc(d ? d.host : "")}</b></div>
     <div class="row"><span>每次可用时长</span><b>${state.minutes} 分钟</b></div>
     <div class="row"><span>题目难度</span><b>${LEVELS[state.level].icon} ${LEVELS[state.level].name}</b></div>
-    <div class="row"><span>题目数量</span><b>${state.selected.length} 道（全部答对才解锁）</b></div>
+    <div class="row"><span>出题方式</span><b>${modeText}</b></div>
     <div class="row"><span>作答方式</span><b>设备自动弹出答题页</b></div>`;
-  $("#push-btn").textContent = state.selected.length
-    ? `推送到设备 · ${state.minutes} 分钟 / ${state.selected.length} 题`
+  const n = quizCount();
+  $("#push-btn").textContent = n
+    ? `推送到设备 · ${state.minutes} 分钟 / ${n} 题`
     : "请先选择题目";
-  $("#push-btn").disabled = state.selected.length === 0 || state.busy;
+  $("#push-btn").disabled = n === 0 || state.busy;
 }
 
 async function doPush() {
-  if (!state.selected.length) return toast("先挑几道题目吧");
+  if (quizCount() === 0) return toast(state.mode === "random" ? "请选择每次随机几道题" : "先挑几道题目吧");
   state.busy = true; renderSummary();
   try {
-    const res = await api("/api/push", {
-      method: "POST",
-      body: JSON.stringify({ mac: state.drawerMac, minutes: state.minutes, questions: state.selected }),
-    });
+    const payload = state.mode === "random"
+      ? { mac: state.drawerMac, minutes: state.minutes, level: state.level, random: true, count: state.count }
+      : { mac: state.drawerMac, minutes: state.minutes, level: state.level, random: false, questions: state.selected };
+    const res = await api("/api/push", { method: "POST", body: JSON.stringify(payload) });
     const host = res.device?.host || "设备";
     savePrefs();
-    toast(`已推送到 ${host}：每 ${state.minutes} 分钟答 ${state.selected.length} 题（${LEVELS[state.level].name}）`, 3600);
+    toast(`已推送到 ${host}：每 ${state.minutes} 分钟${state.mode === "random" ? `随机 ${state.count} 题` : `答 ${state.selected.length} 题`}（${LEVELS[state.level].name}）`, 3600);
     closeDrawer();
     await refresh();
     switchView("overview");
@@ -512,6 +545,14 @@ function bind() {
     $("#min-val").textContent = state.minutes;
     updateMinuteNote(); renderSummary();
   });
+  $$("#mode-row .mode-btn").forEach(b => b.addEventListener("click", () => {
+    state.mode = b.dataset.mode;
+    renderModeRow(); renderPickGrid(); renderSummary(); updateMinuteNote();
+  }));
+  $$("#count-row .count-chip").forEach(b => b.addEventListener("click", () => {
+    state.count = Number(b.dataset.count);
+    renderModeRow(); renderPickGrid(); renderSummary(); updateMinuteNote();
+  }));
   $("#reroll").addEventListener("click", async () => { await loadBank(); toast("换了一批新题目"); });
   $("#bank-regen").addEventListener("click", async () => { await loadBank(); });
   $("#save-settings").addEventListener("click", saveSettings);
