@@ -144,6 +144,7 @@ function renderStats() {
   $("#stat-active").textContent = active.length;
   $("#stat-locked").textContent = locked.length;
   $("#stat-passed").textContent = passed;
+  $("#stat-wrong").textContent = state.devices.reduce((a, d) => a + (d.wrongTotal || 0), 0);
 }
 
 function ringSVG(pct, locked) {
@@ -199,7 +200,7 @@ function renderDevices() {
           ${managed ? `
             <div class="fact"><span class="k">已用</span><span>${fmtMin(d.usedSec)} / ${d.minutes} 分钟</span></div>
             <div class="fact"><span class="k">规则</span><span>${levelName(d.level)} · 每 ${d.minutes} 分钟${d.mode === "random" ? `随机 ${d.randCount} 题` : `答 ${d.questions} 题`}</span></div>
-            <div class="fact"><span class="k">通过</span><span>${d.passed} 次 · 答对 ${d.correct || 0} 题 · 第 ${d.round} 轮</span></div>
+            <div class="fact"><span class="k">通过</span><span>${d.passed} 次 · 答对 ${d.correct || 0} · 答错 ${d.wrongTotal || 0} 题</span></div>
           ` : `
             <div class="fact"><span class="k">状态</span><b>自由上网</b></div>
             <div class="fact muted">还没有设置时间规则，点下面的按钮开始管控。</div>

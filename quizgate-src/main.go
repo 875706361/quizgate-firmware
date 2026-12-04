@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.2.0"
+var appVersion = "1.2.1"
 
 const nftTable = "quizgate"
 
@@ -65,6 +65,7 @@ type Device struct {
 	Round       int        `json:"round"`
 	Passed      int        `json:"passed"`
 	Correct     int        `json:"correct"`
+	WrongTotal  int        `json:"wrongTotal"`
 	Attempts    int        `json:"attempts"`
 	Blocked     bool       `json:"blocked"`
 	QuizPending bool       `json:"quizPending"`
@@ -765,6 +766,7 @@ type deviceView struct {
 	Round        int       `json:"round"`
 	Passed       int       `json:"passed"`
 	Correct      int       `json:"correct"`
+	WrongTotal   int       `json:"wrongTotal"`
 	Questions    int       `json:"questions"`
 	Blocked      bool      `json:"blocked"`
 	Ignored      bool      `json:"ignored"`
@@ -871,7 +873,7 @@ func policyLevel(p *Policy) string {
 func (a *App) view(d *Device) deviceView {
 	v := deviceView{
 		MAC: d.MAC, IP: d.IP, Host: d.Host, Online: a.deviceOnline(d),
-		UsedSec: d.UsedSec, Round: d.Round, Passed: d.Passed, Correct: d.Correct,
+		UsedSec: d.UsedSec, Round: d.Round, Passed: d.Passed, Correct: d.Correct, WrongTotal: d.WrongTotal,
 		Blocked: d.Blocked, Ignored: d.Ignored, UnlockUntil: d.UnlockUntil, LastSeen: d.LastSeen,
 	}
 	if d.Policy != nil {
@@ -1327,6 +1329,7 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	if correct != len(qs) {
 		d.Attempts++
+		d.WrongTotal += len(qs) - correct
 		a.addLog("fail", fmt.Sprintf("%s 答对 %d/%d 题，继续作答", a.name(d), correct, len(qs)))
 		_ = a.save()
 		writeJSON(w, 200, map[string]interface{}{"ok": false, "correct": correct, "total": len(qs), "wrong": wrong})
@@ -1408,10 +1411,13 @@ func main() {
 		}
 		a.state.Devices["A4:CF:12:8E:31:07"].Passed = 3
 		a.state.Devices["A4:CF:12:8E:31:07"].Correct = 14
+		a.state.Devices["A4:CF:12:8E:31:07"].WrongTotal = 3
 		a.state.Devices["7C:8B:CA:44:19:E2"].Passed = 2
 		a.state.Devices["7C:8B:CA:44:19:E2"].Correct = 8
+		a.state.Devices["7C:8B:CA:44:19:E2"].WrongTotal = 2
 		a.state.Devices["F0:18:98:AE:55:12"].Passed = 1
 		a.state.Devices["F0:18:98:AE:55:12"].Correct = 5
+		a.state.Devices["F0:18:98:AE:55:12"].WrongTotal = 1
 		a.state.Devices["A4:CF:12:8E:31:07"].Policy = &Policy{Minutes: 30, Level: "k", Questions: genBank("k", []string{"count", "add", "compare", "shape"}, 4), PushedAt: time.Now()}
 		a.state.Devices["7C:8B:CA:44:19:E2"].Policy = &Policy{Minutes: 30, Level: "k", Questions: genBank("k", []string{"count", "sub", "pattern", "compare"}, 4), PushedAt: time.Now()}
 		for _, dd := range demoDevices {
