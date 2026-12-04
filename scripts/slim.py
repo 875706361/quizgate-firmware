@@ -9,7 +9,7 @@ new = """DEFAULT_PACKAGES.router:=\\
 \tdnsmasq-full firewall4 nftables-json iptables ppp ppp-mod-pppoe odhcp6c odhcpd-ipv6only ip6tables libip6tc kmod-ipt-nat6 \\
 \tblock-mount coremark kmod-nf-nathelper kmod-nf-nathelper-extra kmod-tun \\
 \tipset ip-full default-settings luci luci-proto-ipv6 \\
-\tluci-app-firewall luci-i18n-firewall-zh-cn luci-app-package-manager luci-theme-bootstrap \\
+\tluci-app-firewall luci-i18n-firewall-zh-cn luci-app-package-manager luci-theme-bootstrap luci-theme-argon luci-theme-design \\
 \tcurl ca-certificates kmod-sched-core kmod-sched-bpf kmod-xdp-sockets-diag kmod-veth
 
 """

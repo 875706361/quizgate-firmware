@@ -43,6 +43,7 @@ define Package/quizgate/install
 	$(INSTALL_BIN) ./files/luci-theme-guard $(1)/etc/init.d/luci-theme-guard
 	ln -sf ../init.d/luci-theme-guard $(1)/etc/rc.d/S19luci-theme-guard
 	$(INSTALL_BIN) ./files/95-quizgate $(1)/etc/uci-defaults/95-quizgate
+	$(INSTALL_BIN) ./files/97-quizgate-theme $(1)/etc/uci-defaults/97-quizgate-theme
 	$(INSTALL_BIN) ./files/98-quizgate-wifi $(1)/etc/uci-defaults/98-quizgate-wifi
 	$(INSTALL_BIN) ./files/99-quizgate-lan $(1)/etc/uci-defaults/99-quizgate-lan
 endef

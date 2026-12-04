@@ -1,0 +1,6 @@
+#!/bin/sh
+# 默认用 Argon 主题（装了才切），bootstrap 保留作兜底
+[ -d /www/luci-static/argon ] || exit 0
+uci -q set luci.main.mediaurlbase='/luci-static/argon'
+uci -q commit luci
+exit 0
