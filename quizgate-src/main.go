@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.3.0"
+var appVersion = "1.3.1"
 
 const nftTable = "quizgate"
 
@@ -122,6 +122,17 @@ type SysLog struct {
 
 func (a *App) logf(level, format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
+	// 落盘，重启后仍能查（超过 1MB 轮转一份）
+	if a.dataDir != "" {
+		path := filepath.Join(a.dataDir, "runtime.log")
+		if fi, err := os.Stat(path); err == nil && fi.Size() > 1<<20 {
+			_ = os.Rename(path, path+".1")
+		}
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); err == nil {
+			fmt.Fprintf(f, "%s [%s] %s\n", time.Now().Format("2006-01-02 15:04:05"), level, msg)
+			f.Close()
+		}
+	}
 	a.logMu.Lock()
 	a.sysLogs = append(a.sysLogs, SysLog{Time: time.Now(), Level: level, Msg: msg})
 	if len(a.sysLogs) > 500 {
