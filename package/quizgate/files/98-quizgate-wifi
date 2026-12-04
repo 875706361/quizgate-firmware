@@ -1,0 +1,48 @@
+#!/bin/sh
+# QuizGate: 首次启动生成双频 Wi-Fi（2.4G / 5G 分开，同一密码）
+# 只在首次启动执行，之后家长在 LuCI 里改的不会被覆盖。
+[ -f /etc/config/wireless ] || exit 0
+
+SSID24='MI-R3G'
+SSID5='MI-R3G_5G'
+KEY='88888888'
+
+# 清掉默认生成的单 SSID
+while uci -q delete wireless.@wifi-iface[0]; do :; done
+
+# 找 2.4G / 5G radio（按 band 或 hwmode 判断，找不到就退回 radio0/radio1）
+R24=''
+R5=''
+for r in $(uci show wireless 2>/dev/null | sed -n "s/^wireless\.\(radio[0-9][0-9]*\)\.\(band\|hwmode\)=.*/\1/p" | sort -u); do
+	band=$(uci -q get wireless."$r".band)
+	hw=$(uci -q get wireless."$r".hwmode)
+	case "$band$hw" in
+		*2g*|*11g*|*11b*) [ -z "$R24" ] && R24="$r" ;;
+		*5g*|*11a*) [ -z "$R5" ] && R5="$r" ;;
+	esac
+done
+[ -z "$R24" ] && uci -q get wireless.radio0 >/dev/null 2>&1 && R24=radio0
+[ -z "$R5" ] && uci -q get wireless.radio1 >/dev/null 2>&1 && R5=radio1
+
+add_iface() {
+	sec="$1"; radio="$2"; ssid="$3"
+	uci set wireless."$sec"=wifi-iface
+	uci set wireless."$sec".device="$radio"
+	uci set wireless."$sec".network='lan'
+	uci set wireless."$sec".mode='ap'
+	uci set wireless."$sec".ssid="$ssid"
+	uci set wireless."$sec".encryption='psk2'
+	uci set wireless."$sec".key="$KEY"
+	uci set wireless."$sec".disabled='0'
+	uci set wireless."$sec".isolate='0'
+}
+
+[ -n "$R24" ] && add_iface qg24 "$R24" "$SSID24"
+[ -n "$R5" ] && add_iface qg5 "$R5" "$SSID5"
+
+for r in $R24 $R5; do
+	uci set wireless."$r".disabled='0'
+done
+
+uci commit wireless
+exit 0

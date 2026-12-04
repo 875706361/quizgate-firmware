@@ -41,6 +41,7 @@ define Package/quizgate/install
 	$(INSTALL_DATA) ./files/config.json $(1)/etc/quizgate/config.json
 	ln -sf ../init.d/quizgate $(1)/etc/rc.d/S95quizgate
 	$(INSTALL_BIN) ./files/95-quizgate $(1)/etc/uci-defaults/95-quizgate
+	$(INSTALL_BIN) ./files/98-quizgate-wifi $(1)/etc/uci-defaults/98-quizgate-wifi
 	$(INSTALL_BIN) ./files/99-quizgate-lan $(1)/etc/uci-defaults/99-quizgate-lan
 endef
 
