@@ -78,6 +78,7 @@ const VIEW_META = {
   overview: ["总览", "刷手机可以，但每过一段时间要做几道小题目"],
   bank: ["题库", "幼儿园 / 小学两种难度，选过就会记住"],
   logs: ["记录", "每一次断网、答题、解锁都会留痕"],
+  runtime: ["运行日志", "nft 下发、设备发现、锁定与答题的技术流水"],
   settings: ["设置", "全局开关、识别接口和每日重置"],
 };
 
@@ -90,6 +91,7 @@ function switchView(v) {
   $("#page-sub").textContent = s;
   if (v === "bank" && !state.pool.length) loadBank();
   if (v === "settings") { fillSettings(); renderEnv(); }
+  if (v === "runtime") { loadRuntime(); startRtTimer(); } else stopRtTimer();
 }
 
 /* ---------------- 数据 ---------------- */
@@ -517,6 +519,58 @@ async function saveSettings() {
   } catch (e) { toast(e.message); }
 }
 
+/* ---------------- 运行日志 ---------------- */
+const RT_LEVEL = { info: "信息", warn: "警告", error: "错误" };
+state.rtLevel = "all";
+state.rtLogs = [];
+state.rtTimer = null;
+
+function fmtUptime(sec) {
+  sec = Number(sec) || 0;
+  const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60);
+  if (d) return `${d} 天 ${h} 小时`;
+  if (h) return `${h} 小时 ${m} 分`;
+  return `${m} 分钟`;
+}
+
+async function loadRuntime() {
+  try {
+    const q = state.rtLevel === "all" ? "" : "&level=" + state.rtLevel;
+    const data = await api("/api/runtime-log?limit=300" + q);
+    state.rtLogs = data.logs || [];
+    renderRuntime(data);
+  } catch (e) {
+    toast("运行日志加载失败");
+  }
+}
+
+function renderRuntime(meta) {
+  const list = $("#rt-list");
+  if (!state.rtLogs.length) {
+    list.innerHTML = '<div class="rt-empty">暂无日志</div>';
+  } else {
+    list.innerHTML = [...state.rtLogs].reverse().map(l => {
+      const t = new Date(l.time);
+      const hh = t.toTimeString().slice(0, 8);
+      return `<div class="rt-row lv-${esc(l.level)}">
+        <span class="rt-time">${hh}</span>
+        <span class="rt-lev">${RT_LEVEL[l.level] || esc(l.level)}</span>
+        <span class="rt-msg">${esc(l.msg)}</span>
+      </div>`;
+    }).join("");
+  }
+  if (meta) $("#rt-meta").textContent = `v${meta.version} · 已运行 ${fmtUptime(meta.uptime)} · ${state.rtLogs.length} 条`;
+}
+
+function startRtTimer() {
+  stopRtTimer();
+  if (!$("#rt-auto") || !$("#rt-auto").checked) return;
+  state.rtTimer = setInterval(() => { if (state.view === "runtime") loadRuntime(); }, 4000);
+}
+function stopRtTimer() {
+  if (state.rtTimer) { clearInterval(state.rtTimer); state.rtTimer = null; }
+}
+
 /* ---------------- 事件绑定 ---------------- */
 function bind() {
   $$(".nav-item").forEach(n => n.addEventListener("click", e => { e.preventDefault(); switchView(n.dataset.view); }));
@@ -554,6 +608,21 @@ function bind() {
     state.count = Number(b.dataset.count);
     renderModeRow(); renderPickGrid(); renderSummary(); updateMinuteNote();
   }));
+  $$("#rt-levels button").forEach(b => b.addEventListener("click", () => {
+    state.rtLevel = b.dataset.level;
+    $$("#rt-levels button").forEach(x => x.classList.toggle("on", x === b));
+    loadRuntime();
+  }));
+  $("#rt-refresh").addEventListener("click", loadRuntime);
+  $("#rt-auto").addEventListener("change", startRtTimer);
+  $("#rt-download").addEventListener("click", () => {
+    const txt = state.rtLogs.map(l => `${l.time} [${l.level}] ${l.msg}`).join("\n");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([txt], { type: "text/plain;charset=utf-8" }));
+    a.download = "quizgate-runtime.log";
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
   $("#reroll").addEventListener("click", async () => { await loadBank(); toast("换了一批新题目"); });
   $("#bank-regen").addEventListener("click", async () => { await loadBank(); });
   $("#save-settings").addEventListener("click", saveSettings);

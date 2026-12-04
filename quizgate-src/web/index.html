@@ -31,6 +31,10 @@
         <svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6V2Zm8 1.5V8h4.5L14 3.5ZM8 12h8v2H8v-2Zm0 4h8v2H8v-2Z"/></svg>
         <span>记录</span>
       </a>
+      <a class="nav-item" data-view="runtime">
+        <svg viewBox="0 0 24 24"><path d="M4 3h16v18H4V3Zm3 4v2h10V7H7Zm0 4v2h10v-2H7Zm0 4v2h6v-2H7Z"/></svg>
+        <span>运行日志</span>
+      </a>
       <a class="nav-item" data-view="settings">
         <svg viewBox="0 0 24 24"><path d="M12 8a4 4 0 1 0 0 8 4 4 0 0 0 0-8Zm9.4 4c0 .5-.05 1-.13 1.47l2.06 1.6-2 3.46-2.44-.98a8.9 8.9 0 0 1-2.54 1.47L16 21.5h-4l-.35-2.48a8.9 8.9 0 0 1-2.54-1.47l-2.44.98-2-3.46 2.06-1.6a9.3 9.3 0 0 1 0-2.94L.67 8.93l2-3.46 2.44.98A8.9 8.9 0 0 1 7.65 4.98L8 2.5h4l.35 2.48c.9.34 1.76.84 2.54 1.47l2.44-.98 2 3.46-2.06 1.6c.08.47.13.97.13 1.47Z"/></svg>
         <span>设置</span>
@@ -146,6 +150,26 @@
         <span class="muted small">最新 200 条</span>
       </div>
       <div class="log-list" id="log-list"></div>
+    </section>
+
+    <!-- 运行日志 -->
+    <section class="view" id="view-runtime" hidden>
+      <div class="section-head">
+        <h2>运行日志</h2>
+        <span class="muted small" id="rt-meta">最近 300 条</span>
+      </div>
+      <div class="rt-tools">
+        <div class="rt-seg" id="rt-levels">
+          <button data-level="all" class="on">全部</button>
+          <button data-level="info">信息</button>
+          <button data-level="warn">警告</button>
+          <button data-level="error">错误</button>
+        </div>
+        <label class="rt-auto"><input type="checkbox" id="rt-auto" checked> 自动刷新</label>
+        <button class="btn ghost small" id="rt-refresh">刷新</button>
+        <button class="btn ghost small" id="rt-download">下载</button>
+      </div>
+      <div class="rt-list" id="rt-list"></div>
     </section>
 
     <!-- 设置 -->

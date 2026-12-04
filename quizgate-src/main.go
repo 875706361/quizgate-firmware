@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.2.1"
+var appVersion = "1.3.0"
 
 const nftTable = "quizgate"
 
@@ -109,6 +109,26 @@ type App struct {
 	static  bool
 	started time.Time
 	lastNft time.Time
+	logMu   sync.Mutex
+	sysLogs []SysLog
+}
+
+// SysLog 运行日志：给家长/运维排查用，最多保留 500 条
+type SysLog struct {
+	Time  time.Time `json:"time"`
+	Level string    `json:"level"`
+	Msg   string    `json:"msg"`
+}
+
+func (a *App) logf(level, format string, args ...interface{}) {
+	msg := fmt.Sprintf(format, args...)
+	a.logMu.Lock()
+	a.sysLogs = append(a.sysLogs, SysLog{Time: time.Now(), Level: level, Msg: msg})
+	if len(a.sysLogs) > 500 {
+		a.sysLogs = a.sysLogs[len(a.sysLogs)-500:]
+	}
+	a.logMu.Unlock()
+	log.Printf("[%s] %s", level, msg)
 }
 
 // ---------------------------------------------------------------- 题目生成
@@ -478,8 +498,12 @@ func (a *App) setBlocked(ip string, blocked bool) {
 	} else {
 		s = fmt.Sprintf("delete element inet %s blocked { %s }\n", nftTable, ip)
 	}
-	if err := a.runNft(s); err != nil && blocked {
-		log.Printf("设置封锁失败: %v", err)
+	if err := a.runNft(s); err != nil {
+		a.logf("error", "nft 下发失败 ip=%s blocked=%v: %v", ip, blocked, err)
+	} else if blocked {
+		a.logf("info", "已断网 ip=%s（nft 集合 blocked）", ip)
+	} else {
+		a.logf("info", "已放行 ip=%s（移出 nft 集合）", ip)
 	}
 }
 
@@ -565,6 +589,7 @@ func (a *App) refreshDevices() {
 			if d == nil {
 				d = &Device{MAC: mac, Round: 1}
 				a.state.Devices[mac] = d
+				a.logf("info", "发现新设备 %s ip=%s mac=%s", d.Host, d.IP, mac)
 			}
 			d.IP = ip
 			if host != "*" {
@@ -728,6 +753,7 @@ func (a *App) tick() {
 			d.Quiz = a.newQuizFor(d.Policy)
 			d.QuizAt = time.Now()
 			a.addLog("lock", fmt.Sprintf("%s 使用满 %d 分钟，已断网，等待答题", a.name(d), d.Policy.Minutes))
+			a.logf("warn", "%s 用满 %d 分钟，锁定并出题（%d 题）", a.name(d), d.Policy.Minutes, len(d.Quiz))
 		}
 	}
 	_ = a.save()
@@ -915,6 +941,33 @@ func writeJSON(w http.ResponseWriter, code int, v interface{}) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+func (a *App) handleRuntimeLog(w http.ResponseWriter, r *http.Request) {
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 500 {
+			limit = n
+		}
+	}
+	level := r.URL.Query().Get("level")
+	a.logMu.Lock()
+	logs := make([]SysLog, 0, len(a.sysLogs))
+	for _, l := range a.sysLogs {
+		if level != "" && level != "all" && l.Level != level {
+			continue
+		}
+		logs = append(logs, l)
+	}
+	a.logMu.Unlock()
+	if len(logs) > limit {
+		logs = logs[len(logs)-limit:]
+	}
+	writeJSON(w, 200, map[string]interface{}{
+		"logs":    logs,
+		"version": appVersion,
+		"uptime":  int(time.Since(a.started).Seconds()),
+	})
+}
+
 func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -1013,6 +1066,7 @@ func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
 		mode = fmt.Sprintf("随机 %d 道题", req.Count)
 	}
 	a.addLog("push", fmt.Sprintf("已向 %s 推送规则：每使用 %d 分钟答 %s", a.name(d), req.Minutes, mode))
+	a.logf("info", "推送规则：%s 每 %d 分钟 %s（%s）", a.name(d), req.Minutes, mode, req.Level)
 	_ = a.save()
 	writeJSON(w, 200, map[string]interface{}{"ok": true, "device": a.view(d)})
 }
@@ -1060,6 +1114,7 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		d.QuizAt = time.Now()
 		a.setBlocked(d.IP, true)
 		a.addLog("lock", fmt.Sprintf("家长手动断网：%s", a.name(d)))
+		a.logf("info", "家长手动断网：%s", a.name(d))
 	case "unlock":
 		m := body.Minutes
 		if m <= 0 {
@@ -1072,6 +1127,7 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		d.UnlockUntil = time.Now().Add(time.Duration(m) * time.Minute)
 		a.setBlocked(d.IP, false)
 		a.addLog("unlock", fmt.Sprintf("家长临时放行 %s %d 分钟", a.name(d), m))
+		a.logf("info", "家长临时放行 %s %d 分钟", a.name(d), m)
 	case "reset":
 		if d.Blocked {
 			a.setBlocked(d.IP, false)
@@ -1331,6 +1387,7 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		d.Attempts++
 		d.WrongTotal += len(qs) - correct
 		a.addLog("fail", fmt.Sprintf("%s 答对 %d/%d 题，继续作答", a.name(d), correct, len(qs)))
+		a.logf("warn", "%s 答错 %d 题（答对 %d/%d），仍锁定", a.name(d), len(qs)-correct, correct, len(qs))
 		_ = a.save()
 		writeJSON(w, 200, map[string]interface{}{"ok": false, "correct": correct, "total": len(qs), "wrong": wrong})
 		return
@@ -1346,6 +1403,7 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	d.Attempts = 0
 	a.setBlocked(d.IP, false)
 	a.addLog("pass", fmt.Sprintf("%s 全部答对，解锁并重新计时 %d 分钟", a.name(d), d.Policy.Minutes))
+	a.logf("info", "%s 答对 %d 题，解锁，下一轮 %d 分钟", a.name(d), len(qs), d.Policy.Minutes)
 	_ = a.save()
 	writeJSON(w, 200, map[string]interface{}{
 		"ok": true, "correct": correct, "total": correct, "minutes": d.Policy.Minutes, "device": a.name(d),
@@ -1444,6 +1502,7 @@ func main() {
 		go a.ensureNft() // 缺依赖时后台自动安装并重新下发规则，不阻塞启动
 	}
 	log.Printf("QuizGate %s 已启动，监听 %s（demo=%v dryRun=%v）", appVersion, *listen, *demo, *dryRun)
+	a.logf("info", "QuizGate %s 启动，监听 %s，数据目录 %s", appVersion, *listen, a.dataDir)
 	srv := &http.Server{Addr: *listen, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
 	if err := srv.ListenAndServe(); err != nil && err != io.EOF {
 		log.Fatal(err)
@@ -1459,6 +1518,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/api/bank", a.handleBank)
 	mux.HandleFunc("/api/config", a.handleConfig)
 	mux.HandleFunc("/api/repair", a.handleRepair)
+	mux.HandleFunc("/api/runtime-log", a.handleRuntimeLog)
 	mux.HandleFunc("/api/quiz", a.handleQuiz)
 	mux.HandleFunc("/api/quiz/submit", a.handleSubmit)
 	mux.HandleFunc("/api/quiz/check", a.handleCheck)
