@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.1"
+var appVersion = "1.5.2"
 
 const nftTable = "quizgate"
 
@@ -94,9 +94,11 @@ type State struct {
 	Logs    []LogEntry         `json:"logs"`
 	Day     string             `json:"day"`
 
-	// 试用额度按天累计，跨 MAC 轮换共用，防止「换 MAC 反复领试用」
-	GraceDay      string `json:"graceDay"`
-	GraceSpentSec int    `json:"graceSpentSec"`
+	// 试用额度按天累计，按「同一台设备」（主机名）共用，防止换 MAC 反复领试用；
+	// 主机名拿不到的设备记在空键里，也不影响别的新设备。
+	GraceDay      string         `json:"graceDay"`
+	GraceSpentSec int            `json:"graceSpentSec,omitempty"` // 旧版字段，仅兼容读取
+	GraceSpent    map[string]int `json:"graceSpent,omitempty"`
 }
 
 type Config struct {
@@ -860,7 +862,21 @@ func (a *App) refreshDevices() {
 				if d.IP == "" && ip.To4() != nil {
 					d.IP = ip.String()
 				}
-				d.LastSeen = time.Now()
+				// 邻居表里的 STALE 只是旧的 ARP 缓存，设备早就走了；
+				// 拿它当「在线」会让已下线的机器一直算在线，还会跟新 MAC 抢身份。
+				// 新发现设备例外（第一次出现时就是靠这条记录认人的）。
+				fresh := d.LastSeen.IsZero()
+				for _, w := range f {
+					switch w {
+					case "REACHABLE", "DELAY", "PROBE", "PERMANENT", "NOARP":
+						fresh = true
+					case "FAILED", "INCOMPLETE":
+						fresh = false
+					}
+				}
+				if fresh && !strings.Contains(line, "FAILED") && !strings.Contains(line, "INCOMPLETE") {
+					d.LastSeen = time.Now()
+				}
 			}
 		}
 	}
@@ -995,6 +1011,7 @@ func (a *App) tick() {
 	if a.state.GraceDay != today0 {
 		a.state.GraceDay = today0
 		a.state.GraceSpentSec = 0
+		a.state.GraceSpent = nil
 	}
 
 	// 午夜重置
@@ -1060,7 +1077,8 @@ func (a *App) tick() {
 		if active {
 			d.UsedSec += 3
 			if d.Probation {
-				a.state.GraceSpentSec += 3
+				a.ensureGraceMap()
+				a.state.GraceSpent[graceBucket(d)] += 3
 			}
 		}
 		if d.UsedSec >= d.Policy.Minutes*60 {
@@ -1163,6 +1181,15 @@ func quizQuestions(d *Device) []Question {
 
 // mergeByHost 处理手机重连后 MAC 变化（私有 Wi-Fi 地址）导致的重复设备
 func (a *App) mergeByHost() {
+	leaseMACs := map[string]bool{}
+	if b, err := os.ReadFile("/tmp/dhcp.leases"); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 3 {
+				leaseMACs[strings.ToUpper(f[1])] = true
+			}
+		}
+	}
 	groups := map[string][]*Device{}
 	for _, d := range a.state.Devices {
 		h := normalizeHost(d.Host)
@@ -1175,10 +1202,27 @@ func (a *App) mergeByHost() {
 		if len(list) < 2 {
 			continue
 		}
-		sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.After(list[j].LastSeen) })
+		// 身份跟着「当前在线的那台」走：换 MAC 后旧条目往往还在邻居表里且时间更新，
+		// 不能让旧 MAC 抢回身份，否则之后按新 MAC 统计的流量就记不到这台设备上。
+		sort.Slice(list, func(i, j int) bool {
+			li, lj := leaseMACs[list[i].MAC], leaseMACs[list[j].MAC]
+			if li != lj {
+				return li // 租约里的 MAC 才是这台设备现在真正在用的
+			}
+			oi, oj := a.deviceOnline(list[i]), a.deviceOnline(list[j])
+			if oi != oj {
+				return oi
+			}
+			return list[i].LastSeen.After(list[j].LastSeen)
+		})
 		keep := list[0]
 		for _, o := range list[1:] {
 			a.absorbDevice(keep, o)
+		}
+		if c := a.readCounters(); c != nil {
+			if v, ok := c[keep.MAC]; ok {
+				keep.LastBytes = v
+			}
 		}
 	}
 	a.inheritRotated()
@@ -1203,8 +1247,10 @@ func (a *App) adoptDevice(d *Device) {
 		return
 	}
 	grace := a.cfg.NewDeviceGraceMin * 60
+	bucket := graceBucket(d)
 	if grace > 0 {
-		if left := grace - a.state.GraceSpentSec; left < grace {
+		a.ensureGraceMap()
+		if left := grace - a.state.GraceSpent[bucket]; left < grace {
 			grace = left
 		}
 	}
@@ -1221,7 +1267,27 @@ func (a *App) adoptDevice(d *Device) {
 	if d.Round == 0 {
 		d.Round = 1
 	}
-	a.logf("info", "新设备 %s（%s）自动纳管：先试用 %d 分钟（当天剩余试用额度 %d 分钟），之后每 %d 分钟答题", hostLabel(d), macKind(d.MAC), graceMin, grace, a.cfg.DefaultMinutes)
+	if graceMin == 0 {
+		a.logf("info", "新设备 %s（%s）自动纳管：当天试用额度已用完，连上即答题（每 %d 分钟一轮）", hostLabel(d), macKind(d.MAC), a.cfg.DefaultMinutes)
+	} else {
+		a.logf("info", "新设备 %s（%s）自动纳管：先试用 %d 分钟（这台设备当天剩余 %d 秒），之后每 %d 分钟答题", hostLabel(d), macKind(d.MAC), graceMin, grace, a.cfg.DefaultMinutes)
+	}
+}
+
+func (a *App) ensureGraceMap() {
+	if a.state.GraceSpent == nil {
+		a.state.GraceSpent = map[string]int{}
+	}
+}
+
+// graceBucket 试用额度的归属：同一台设备换了随机 MAC，主机名不变 → 还是同一份额度；
+// 家里新买的设备主机名不同 → 各领各的，不会被别人的轮换扣光。
+func graceBucket(d *Device) string {
+	h := strings.ToLower(strings.TrimSpace(d.Host))
+	if h == "" || h == "*" || h == "?" || h == "-" {
+		return ""
+	}
+	return h
 }
 
 // absorbDevice 把 o 的状态并入 keep（同一台设备换了 MAC），然后用过的 MAC 记进历史，

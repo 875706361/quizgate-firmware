@@ -209,7 +209,7 @@
         <div class="field">
           <div>
             <label>自动纳管新设备</label>
-            <p class="muted small">手机开着「私有 Wi-Fi 地址」时，换一个 MAC 就等于一台新设备。开启后新设备自动纳入管控，换 MAC 不会重置额度。</p>
+            <p class="muted small">手机开着「私有 Wi-Fi 地址」时，换一个 MAC 就等于一台新设备。开启后新设备自动纳入管控；同一台设备换 MAC 会沿用原来的计时和断网状态。</p>
           </div>
           <label class="switch">
             <input type="checkbox" id="set-automanage" checked>
@@ -219,7 +219,7 @@
         <div class="field">
           <div>
             <label>新设备试用时长（分钟）</label>
-            <p class="muted small">新设备先给这么多分钟试用，到点开始答题。填 0 表示一连上就要先答题。</p>
+            <p class="muted small">每台新设备先给这么多分钟试用，到点开始答题。同一台设备换 MAC 不会重新领这份额度；填 0 表示一连上就要先答题。</p>
           </div>
           <input class="input narrow" id="set-grace" type="number" min="0" max="120" value="5">
         </div>
