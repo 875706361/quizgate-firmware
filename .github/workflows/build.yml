@@ -61,9 +61,11 @@ jobs:
           mkdir -p lede/package/quizgate/files
           cp -r package/quizgate/Makefile lede/package/quizgate/
           cp -r package/quizgate/files/. lede/package/quizgate/files/
+          VERSION=$(sed -n 's/^PKG_VERSION:=//p' package/quizgate/Makefile)
+          echo "quizgate version: $VERSION"
           cd quizgate-src
           GOOS=linux GOARCH=mipsle GOMIPS=softfloat CGO_ENABLED=0 \
-            go build -trimpath -ldflags "-s -w -X main.appVersion=1.4.1" \
+            go build -trimpath -ldflags "-s -w -X main.appVersion=$VERSION" \
             -o ../lede/package/quizgate/files/quizgate-mipsel_24kc .
           file ../lede/package/quizgate/files/quizgate-mipsel_24kc
 
@@ -90,16 +92,37 @@ jobs:
             'CONFIG_PACKAGE_luci=y' \
             'CONFIG_PACKAGE_luci-i18n-base-zh-cn=y' \
             'CONFIG_PACKAGE_luci-theme-bootstrap=y' \
-            'CONFIG_PACKAGE_luci-app-firewall=y' > .config
+            'CONFIG_PACKAGE_luci-app-firewall=y' \
+            'CONFIG_CCACHE=y' > .config
           make defconfig
           grep -E 'CONFIG_PACKAGE_quizgate|DEVICE_xiaomi_mi-router-3g|CONFIG_PACKAGE_luci=' .config
+
+      - name: Cache OpenWrt source tarballs
+        uses: actions/cache@v4
+        with:
+          path: lede/dl
+          key: dl-${{ hashFiles('.github/workflows/build.yml', 'package/**', 'feeds.conf*') }}-${{ github.run_id }}
+          restore-keys: |
+            dl-
 
       - name: Download sources
         run: |
           cd lede
           make -j"$(nproc)" download
 
+      - name: Restore ccache
+        uses: actions/cache@v4
+        with:
+          path: lede/.ccache
+          key: ccache-${{ hashFiles('.github/workflows/build.yml', 'patches/**') }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-
+
       - name: Build firmware
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/lede/.ccache
+          CCACHE_MAXSIZE: 3G
+          CCACHE_COMPILERCHECK: content
         run: |
           cd lede
           make -j"$(nproc)" || make -j1 V=s
