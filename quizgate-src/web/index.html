@@ -74,6 +74,12 @@
         <span>⚠️ 路由器还没装好 nftables，断网不会生效。</span>
         <button class="btn tiny" id="warn-repair">自动安装依赖</button>
       </div>
+      <div class="diag-bar" id="diag-bar">
+        <span class="diag-item"><b>硬件加速</b><i id="diag-offload">…</i></span>
+        <span class="diag-item"><b>LAN</b><i id="diag-lan">…</i></span>
+        <span class="diag-item"><b>断网规则</b><i id="diag-nft">…</i></span>
+        <button class="btn tiny ghost" id="diag-fix">自检并修复</button>
+      </div>
       <div class="stats">
         <div class="stat">
           <div class="stat-icon indigo">📱</div>

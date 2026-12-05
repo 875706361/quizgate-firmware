@@ -103,10 +103,13 @@ async function refresh() {
     state.logs = data.logs || [];
     if (!state.prefsLoaded) { state.prefsLoaded = true; loadPrefs(); }
     state.nftOk = !!data.nftAvailable;
+    state.offload = data.offload || "";
+    state.lanAddrs = data.lanAddrs || [];
     renderStats();
     renderDevices();
     renderLogs();
     renderEnv();
+    renderDiag();
     $("#global-switch").checked = !!state.config.enabled;
     $("#router-ver").textContent = "QuizGate v" + (data.version || "1.0.0");
     $("#today-pill").innerHTML = state.config.enabled
@@ -126,6 +129,19 @@ function renderEnv() {
     pill.textContent = ok ? "✔ 正常" : "✘ 缺失";
     pill.classList.toggle("bad", !ok);
   }
+}
+
+function renderDiag() {
+  const off = $("#diag-offload"), lan = $("#diag-lan"), nft = $("#diag-nft");
+  if (!off) return;
+  const o = state.offload || "";
+  const okOff = o === "demo" || o === "0/0";
+  off.textContent = okOff ? "已关闭（计数/断网可生效）" : (o ? "仍开启 " + o : "未知");
+  off.className = okOff ? "" : "bad";
+  lan.textContent = state.lanAddrs.length ? state.lanAddrs.slice(0, 2).join(" / ") : "未读到地址";
+  lan.className = state.lanAddrs.length ? "" : "warn";
+  nft.textContent = state.nftOk ? "已下发" : "缺失";
+  nft.className = state.nftOk ? "" : "bad";
 }
 
 async function repairNft() {
@@ -628,6 +644,7 @@ function bind() {
   $("#save-settings").addEventListener("click", saveSettings);
   $("#repair-nft").addEventListener("click", repairNft);
   $("#warn-repair").addEventListener("click", repairNft);
+  $("#diag-fix").addEventListener("click", repairNft);
   $("#global-switch").addEventListener("change", async e => {
     const cfg = { ...state.config, enabled: e.target.checked };
     try {

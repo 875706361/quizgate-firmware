@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=quizgate
-PKG_VERSION:=1.4.1
+PKG_VERSION:=1.5.0
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=QuizGate
@@ -12,7 +12,7 @@ define Package/quizgate
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Screen-time quiz gate for kids
-  DEPENDS:=+nftables-json +kmod-nft-nat
+  DEPENDS:=+nftables-json +kmod-nft-nat +kmod-nft-core +conntrack-tools
   URL:=https://github.com/875706361/quizgate
 endef
 

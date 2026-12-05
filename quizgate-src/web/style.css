@@ -412,3 +412,12 @@ input{font:inherit}
   .main{padding-top:8px}
   .sidebar{padding-bottom:4px}
 }
+
+/* 自检条：一眼看出断网到底有没有生效 */
+.diag-bar{display:flex;gap:16px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-radius:14px;background:#f6f7fb;border:1px solid #e8eaf2;margin:0 0 14px;font-size:12.5px;color:#5b6478}
+.diag-item{display:inline-flex;gap:6px;align-items:center}
+.diag-item b{font-weight:600;color:#3b4252}
+.diag-item i{font-style:normal;font-weight:700;color:#0f9d58}
+.diag-item i.bad{color:#d93025}
+.diag-item i.warn{color:#b26a00}
+.diag-bar .btn{margin-left:auto}

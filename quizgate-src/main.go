@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.4.1"
+var appVersion = "1.5.0"
 
 const nftTable = "quizgate"
 
@@ -75,6 +75,8 @@ type Device struct {
 	LastBytes   uint64     `json:"lastBytes"`
 	Quiz        []Question `json:"quiz,omitempty"`
 	QuizAt      time.Time  `json:"quizAt"`
+	Addrs       []string   `json:"-"`                    // 当前邻居表里的全部 IP（v4+v6）
+	BlockAddrs  []string   `json:"blockAddrs,omitempty"` // 断网时下发的 IP，放行时按它清理
 }
 
 type LogEntry struct {
@@ -111,6 +113,8 @@ type App struct {
 	lastNft time.Time
 	logMu   sync.Mutex
 	sysLogs []SysLog
+	nftSig  string
+	offload string
 }
 
 // SysLog 运行日志：给家长/运维排查用，最多保留 500 条
@@ -415,6 +419,20 @@ func genBank(level string, types []string, n int) []Question {
 }
 
 // ---------------------------------------------------------------- nftables
+//
+// 断网分三层，任一层失效还有下一层兜底：
+//  1. netdev/ingress 按 MAC 丢包：IPv4/IPv6 全覆盖，设备换 IP 也逃不掉；
+//  2. inet/ip6 prerouting 把 80/53 重定向到答题页（弹门户）；
+//  3. inet/forward 再按 IPv4 drop 一次（老内核无 netdev 支持时兜底）。
+//
+// 关键：必须关闭 flow offload（HWNAT）。开启时已建立的连接直接走硬件快路径，
+// 不再经过 netfilter——计数器一直是 0、断网也不生效，这就是手机/平板
+// 「管控没反应」的根因。启动时强制 uci 关闭并 reload firewall。
+
+const (
+	nft6Table   = "quizgate6"
+	nftDevTable = "quizgate_lan"
+)
 
 func (a *App) nftBin() string {
 	p, err := exec.LookPath("nft")
@@ -438,37 +456,121 @@ func (a *App) runNft(script string) error {
 	return nil
 }
 
-func (a *App) ruleset() string {
-	var sb strings.Builder
-	sb.WriteString("table inet " + nftTable + " {\n")
-	sb.WriteString("\tset blocked {\n\t\ttype ipv4_addr\n\t\tflags timeout\n\t\tcomment \"quizgate-blocked\"\n\t}\n")
-	sb.WriteString("\tchain acct {\n\t\ttype filter hook forward priority 0; policy accept;\n")
-	keys := make([]string, 0, len(a.state.Devices))
-	for k := range a.state.Devices {
-		keys = append(keys, k)
+func (a *App) lanDev() string {
+	if a.cfg.LAN != "" {
+		return a.cfg.LAN
 	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		d := a.state.Devices[k]
-		if d.IP == "" || d.Ignored {
+	return "br-lan"
+}
+
+// lanAddrs 读 LAN 网桥上的 IPv4/IPv6 地址，用于放行「到路由器本身」的流量
+// （答题页、DNS、DHCP），其余一律丢弃。
+func (a *App) lanAddrs() (v4, v6 []string) {
+	out, err := exec.Command("ip", "addr", "show", "dev", a.lanDev()).Output()
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
 			continue
 		}
-		sb.WriteString(fmt.Sprintf("\t\tip saddr %s counter comment \"qg:%s\"\n", d.IP, d.MAC))
+		switch f[0] {
+		case "inet":
+			if ip, _, err := net.ParseCIDR(f[1]); err == nil {
+				v4 = append(v4, ip.String())
+			}
+		case "inet6":
+			if ip, _, err := net.ParseCIDR(f[1]); err == nil {
+				v6 = append(v6, ip.String())
+			}
+		}
+	}
+	return
+}
+
+// trackedMACs 需要计时的设备（有规则且没被忽略）
+func (a *App) trackedMACs() []string {
+	out := make([]string, 0, len(a.state.Devices))
+	for mac, d := range a.state.Devices {
+		if d.Policy == nil || d.Ignored {
+			continue
+		}
+		if _, err := net.ParseMAC(mac); err != nil {
+			continue
+		}
+		out = append(out, mac)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (a *App) ruleset() string {
+	var sb strings.Builder
+	lan := a.lanDev()
+	v4, v6 := a.lanAddrs()
+
+	sb.WriteString("table netdev " + nftDevTable + " {\n")
+	sb.WriteString("\tset blocked_macs {\n\t\ttype ether_addr\n\t\tflags timeout\n\t\tcomment \"quizgate-blocked\"\n\t}\n")
+	sb.WriteString("\tchain track {\n")
+	sb.WriteString("\t\ttype filter hook ingress device \"" + lan + "\" priority -400; policy accept;\n")
+	for _, mac := range a.trackedMACs() {
+		sb.WriteString("\t\tether saddr " + mac + " counter comment \"qg:" + mac + "\"\n")
 	}
 	sb.WriteString("\t}\n")
-	sb.WriteString("\tchain enforce {\n\t\ttype filter hook forward priority -20; policy accept;\n")
-	sb.WriteString("\t\tip saddr @blocked counter drop\n")
-	sb.WriteString("\t}\n")
+	sb.WriteString("\tchain gate {\n")
+	sb.WriteString("\t\ttype filter hook ingress device \"" + lan + "\" priority -500; policy accept;\n")
+	sb.WriteString("\t\tether saddr @blocked_macs ether type arp accept\n")
+	sb.WriteString("\t\tether saddr @blocked_macs icmpv6 type { nd-router-solicit, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept\n")
+	sb.WriteString("\t\tether saddr @blocked_macs udp dport 67 accept\n")
+	if len(v4) > 0 {
+		sb.WriteString("\t\tether saddr @blocked_macs ip daddr { " + strings.Join(v4, ", ") + " } accept\n")
+	}
+	if len(v6) > 0 {
+		sb.WriteString("\t\tether saddr @blocked_macs ip6 daddr { " + strings.Join(v6, ", ") + " } accept\n")
+	}
+	sb.WriteString("\t\tether saddr @blocked_macs tcp dport 80 accept\n")
+	sb.WriteString("\t\tether saddr @blocked_macs udp dport 53 accept\n")
+	sb.WriteString("\t\tether saddr @blocked_macs tcp dport 53 accept\n")
+	sb.WriteString("\t\tether saddr @blocked_macs counter drop\n")
+	sb.WriteString("\t}\n}\n")
+
+	sb.WriteString("table inet " + nftTable + " {\n")
+	sb.WriteString("\tset blocked {\n\t\ttype ipv4_addr\n\t\tflags timeout\n\t}\n")
+	sb.WriteString("\tchain enforce {\n\t\ttype filter hook forward priority -20; policy accept;\n\t\tip saddr @blocked counter drop\n\t}\n")
 	sb.WriteString("\tchain portal {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n")
 	sb.WriteString(fmt.Sprintf("\t\tip saddr @blocked tcp dport 80 redirect to :%d\n", a.cfg.PortalPort))
 	sb.WriteString("\t\tip saddr @blocked udp dport 53 redirect to :53\n")
 	sb.WriteString("\t\tip saddr @blocked tcp dport 53 redirect to :53\n")
-	sb.WriteString("\t}\n")
-	sb.WriteString("}\n")
+	sb.WriteString("\t}\n}\n")
+
+	sb.WriteString("table ip6 " + nft6Table + " {\n")
+	sb.WriteString("\tset blocked6 {\n\t\ttype ipv6_addr\n\t\tflags timeout\n\t}\n")
+	sb.WriteString("\tchain portal6 {\n\t\ttype nat hook prerouting priority dstnat; policy accept;\n")
+	sb.WriteString(fmt.Sprintf("\t\tip6 saddr @blocked6 tcp dport 80 redirect to :%d\n", a.cfg.PortalPort))
+	sb.WriteString("\t\tip6 saddr @blocked6 udp dport 53 redirect to :53\n")
+	sb.WriteString("\t\tip6 saddr @blocked6 tcp dport 53 redirect to :53\n")
+	sb.WriteString("\t}\n}\n")
 	return sb.String()
 }
 
-// syncNft 重建表并把当前 blocked 状态写回
+func (a *App) nftSignature() string {
+	return a.lanDev() + "|" + strings.Join(a.trackedMACs(), ",")
+}
+
+// elemCmd 生成 add/delete element 语句；IPv4 进 inet 表，IPv6 进 ip6 表
+func elemCmd(action, ip, timeout string) string {
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return ""
+	}
+	if parsed.To4() != nil {
+		return fmt.Sprintf("%s element inet %s blocked { %s%s }\n", action, nftTable, ip, timeout)
+	}
+	return fmt.Sprintf("%s element ip6 %s blocked6 { %s%s }\n", action, nft6Table, ip, timeout)
+}
+
+// syncNft 重建三张表，并把当前 blocked 状态写回
 func (a *App) syncNft() {
 	script := a.ruleset()
 	if a.dryRun || a.demo {
@@ -478,47 +580,110 @@ func (a *App) syncNft() {
 	if a.nftBin() == "" {
 		return
 	}
-	// 先删旧表（表不存在时会报错，忽略即可），再整表下发
-	_ = a.runNft("delete table inet " + nftTable + "\n")
+	for _, t := range []string{"inet " + nftTable, "ip6 " + nft6Table, "netdev " + nftDevTable} {
+		_ = a.runNft("delete table " + t + "\n")
+	}
 	full := script
-	// 重建后重新标记被锁设备
 	for _, d := range a.state.Devices {
-		if d.Blocked && d.IP != "" {
-			full += fmt.Sprintf("add element inet %s blocked { %s timeout 12h }\n", nftTable, d.IP)
+		if !d.Blocked || d.MAC == "" {
+			continue
+		}
+		full += fmt.Sprintf("add element netdev %s blocked_macs { %s timeout 12h }\n", nftDevTable, d.MAC)
+		for _, ip := range d.BlockAddrs {
+			full += elemCmd("add", ip, " timeout 12h")
+		}
+		if d.IP != "" && len(d.BlockAddrs) == 0 {
+			full += elemCmd("add", d.IP, " timeout 12h")
 		}
 	}
 	if err := a.runNft(full); err != nil {
 		log.Printf("同步 nft 失败: %v", err)
+		a.logf("error", "同步 nft 失败: %v", err)
 	}
 	for _, d := range a.state.Devices {
 		d.LastBytes = 0
 	}
 }
 
-func (a *App) setBlocked(ip string, blocked bool) {
-	if ip == "" {
+// applyBlock 按 MAC + 当前所有 IP 断网/放行。逐条下发，删除不存在的元素不算错。
+func (a *App) applyBlock(d *Device, blocked bool) {
+	if d == nil {
 		return
 	}
 	if a.dryRun || a.demo {
-		log.Printf("[demo] %s blocked=%v", ip, blocked)
+		log.Printf("[demo] %s(%s) blocked=%v", d.Host, d.MAC, blocked)
 		return
 	}
-	var s string
-	if blocked {
-		s = fmt.Sprintf("add element inet %s blocked { %s timeout 12h }\n", nftTable, ip)
-	} else {
-		s = fmt.Sprintf("delete element inet %s blocked { %s }\n", nftTable, ip)
+	if a.nftBin() == "" {
+		return
 	}
-	if err := a.runNft(s); err != nil {
-		a.logf("error", "nft 下发失败 ip=%s blocked=%v: %v", ip, blocked, err)
-	} else if blocked {
-		a.logf("info", "已断网 ip=%s（nft 集合 blocked）", ip)
+	var lines []string
+	if blocked {
+		d.BlockAddrs = mergeAddrs(d.BlockAddrs, append([]string{d.IP}, d.Addrs...)...)
+		if d.MAC != "" {
+			lines = append(lines, fmt.Sprintf("add element netdev %s blocked_macs { %s timeout 12h }", nftDevTable, d.MAC))
+		}
+		for _, ip := range d.BlockAddrs {
+			if c := elemCmd("add", ip, " timeout 12h"); c != "" {
+				lines = append(lines, strings.TrimSpace(c))
+			}
+		}
 	} else {
-		a.logf("info", "已放行 ip=%s（移出 nft 集合）", ip)
+		if d.MAC != "" {
+			lines = append(lines, fmt.Sprintf("delete element netdev %s blocked_macs { %s }", nftDevTable, d.MAC))
+		}
+		for _, ip := range d.BlockAddrs {
+			if c := elemCmd("delete", ip, ""); c != "" {
+				lines = append(lines, strings.TrimSpace(c))
+			}
+		}
+		for _, ip := range d.Addrs {
+			if c := elemCmd("delete", ip, ""); c != "" {
+				lines = append(lines, strings.TrimSpace(c))
+			}
+		}
+		d.BlockAddrs = nil
+	}
+	for _, ln := range lines {
+		_ = a.runNft(ln + "\n")
+	}
+	if blocked {
+		for _, ip := range d.BlockAddrs {
+			a.flushConntrack(ip)
+		}
+		a.logf("info", "已断网 %s（mac=%s ip=%s）", a.name(d), d.MAC, strings.Join(d.BlockAddrs, ","))
+	} else {
+		a.logf("info", "已放行 %s（mac=%s）", a.name(d), d.MAC)
 	}
 }
 
-// 读取每台设备的累计字节，用于判断「是否真的在用」
+// flushConntrack 清掉旧连接，避免已建立的流继续偷跑
+func (a *App) flushConntrack(ip string) {
+	bin, err := exec.LookPath("conntrack")
+	if err != nil {
+		return
+	}
+	_ = exec.Command(bin, "-D", "-s", ip).Run()
+	_ = exec.Command(bin, "-D", "-d", ip).Run()
+}
+
+func mergeAddrs(base []string, extra ...string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(base)+len(extra))
+	for _, group := range [][]string{base, extra} {
+		for _, ip := range group {
+			ip = strings.TrimSpace(ip)
+			if ip == "" || net.ParseIP(ip) == nil || seen[ip] {
+				continue
+			}
+			seen[ip] = true
+			out = append(out, ip)
+		}
+	}
+	return out
+}
+
+// 读取每台设备的累计字节（netdev ingress 计数，按 MAC）
 func (a *App) readCounters() map[string]uint64 {
 	out := map[string]uint64{}
 	if a.dryRun || a.demo {
@@ -528,7 +693,7 @@ func (a *App) readCounters() map[string]uint64 {
 	if bin == "" {
 		return out
 	}
-	raw, err := exec.Command(bin, "-j", "list", "chain", "inet", nftTable, "acct").Output()
+	raw, err := exec.Command(bin, "-j", "list", "chain", "netdev", nftDevTable, "track").Output()
 	if err != nil {
 		return out
 	}
@@ -568,7 +733,38 @@ func (a *App) readCounters() map[string]uint64 {
 	return out
 }
 
-// ---------------------------------------------------------------- 系统信息
+// ensureNoFlowOffload 关闭 HWNAT/flow offload：不关的话计数与断网都会被绕过
+func (a *App) ensureNoFlowOffload() string {
+	if a.demo || a.dryRun {
+		return "demo"
+	}
+	get := func(k string) string {
+		out, _ := exec.Command("uci", "-q", "get", k).Output()
+		return strings.TrimSpace(string(out))
+	}
+	changed := false
+	for _, k := range []string{"firewall.@defaults[0].flow_offloading", "firewall.@defaults[0].flow_offloading_hw"} {
+		if get(k) == "0" {
+			continue
+		}
+		if _, err := exec.Command("uci", "set", k+"=0").CombinedOutput(); err != nil {
+			a.logf("error", "关闭 %s 失败: %v", k, err)
+			continue
+		}
+		changed = true
+	}
+	if changed {
+		_ = exec.Command("uci", "commit", "firewall").Run()
+		if out, err := exec.Command("/etc/init.d/firewall", "reload").CombinedOutput(); err != nil {
+			a.logf("error", "firewall reload 失败: %v: %s", err, strings.TrimSpace(string(out)))
+		} else {
+			a.logf("info", "已关闭 flow offload 并重载防火墙（否则断网/计时会被硬件加速绕过）")
+		}
+	}
+	st := get("firewall.@defaults[0].flow_offloading") + "/" + get("firewall.@defaults[0].flow_offloading_hw")
+	a.offload = st
+	return st
+}
 
 var demoDevices = []struct {
 	MAC, IP, Host string
@@ -584,7 +780,6 @@ var demoDevices = []struct {
 func (a *App) refreshDevices() {
 	// DHCP 租约
 	leases, err := os.ReadFile("/tmp/dhcp.leases")
-	seen := map[string]bool{}
 	if err == nil {
 		for _, line := range strings.Split(string(leases), "\n") {
 			f := strings.Fields(line)
@@ -595,12 +790,11 @@ func (a *App) refreshDevices() {
 			if net.ParseIP(ip) == nil {
 				continue
 			}
-			seen[mac] = true
 			d := a.state.Devices[mac]
 			if d == nil {
 				d = &Device{MAC: mac, Round: 1}
 				a.state.Devices[mac] = d
-				a.logf("info", "发现新设备 %s ip=%s mac=%s", d.Host, d.IP, mac)
+				a.logf("info", "发现新设备 %s ip=%s mac=%s（DHCP 租约）", host, ip, mac)
 			}
 			d.IP = ip
 			if host != "*" {
@@ -609,26 +803,74 @@ func (a *App) refreshDevices() {
 			d.LastSeen = time.Now()
 		}
 	}
-	// 合并同一台设备因 MAC 变化产生的重复条目
-	a.mergeByHost()
 
-	// ARP / 邻居表补充在线状态
+	// 邻居表（ARP/NDP）：静态 IP、没有 DHCP 租约的手机/平板也能发现；
+	// 同时收集每个 MAC 当前的全部 IPv4/IPv6 地址，断网时按 MAC 全封。
+	addrs := map[string][]string{}
 	if a.cfg.LAN != "" {
-		if out, err := exec.Command("ip", "neigh", "show", "dev", a.cfg.LAN).Output(); err == nil {
+		for _, fam := range []string{"-4", "-6"} {
+			out, err := exec.Command("ip", fam, "neigh", "show", "dev", a.lanDev()).Output()
+			if err != nil {
+				continue
+			}
 			for _, line := range strings.Split(string(out), "\n") {
 				f := strings.Fields(line)
-				if len(f) < 5 || net.ParseIP(f[0]) == nil {
+				if len(f) < 4 {
 					continue
 				}
-				state := f[len(f)-1]
-				for _, d := range a.state.Devices {
-					if d.IP == f[0] && (state == "REACHABLE" || state == "DELAY" || state == "STALE") {
-						d.LastSeen = time.Now()
+				ip := net.ParseIP(f[0])
+				if ip == nil {
+					continue
+				}
+				mac := ""
+				for i := 0; i+1 < len(f); i++ {
+					if f[i] == "lladdr" {
+						mac = strings.ToUpper(f[i+1])
+						break
 					}
 				}
+				if _, e := net.ParseMAC(mac); e != nil {
+					continue
+				}
+				addrs[mac] = append(addrs[mac], ip.String())
+				d := a.state.Devices[mac]
+				if d == nil {
+					d = &Device{MAC: mac, Round: 1, Host: "*"}
+					a.state.Devices[mac] = d
+					a.logf("info", "发现新设备 ip=%s mac=%s（邻居表，可能是静态 IP）", ip, mac)
+				}
+				if d.IP == "" && ip.To4() != nil {
+					d.IP = ip.String()
+				}
+				d.LastSeen = time.Now()
 			}
 		}
 	}
+	for mac, d := range a.state.Devices {
+		if list := addrs[mac]; len(list) > 0 {
+			sort.Strings(list)
+			d.Addrs = list
+		}
+	}
+
+	// 合并同一台设备因 MAC 变化产生的重复条目
+	a.mergeByHost()
+}
+
+func sameAddrs(a1, a2 []string) bool {
+	if len(a1) != len(a2) {
+		return false
+	}
+	x := append([]string(nil), a1...)
+	y := append([]string(nil), a2...)
+	sort.Strings(x)
+	sort.Strings(y)
+	for i := range x {
+		if x[i] != y[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *App) addLog(kind, text string) {
@@ -699,6 +941,10 @@ func (a *App) tick() {
 	if !a.demo {
 		a.refreshDevices()
 	}
+	if sig := a.nftSignature(); sig != a.nftSig {
+		a.syncNft()
+		a.nftSig = sig
+	}
 
 	// 午夜重置
 	if a.cfg.ResetMidnight {
@@ -706,7 +952,7 @@ func (a *App) tick() {
 		if a.state.Day != "" && a.state.Day != today {
 			for _, d := range a.state.Devices {
 				if d.Blocked {
-					a.setBlocked(d.IP, false)
+					a.applyBlock(d, false)
 				}
 				d.UsedSec = 0
 				d.Blocked = false
@@ -734,13 +980,20 @@ func (a *App) tick() {
 		if !d.UnlockUntil.IsZero() && now.Before(d.UnlockUntil) {
 			if d.Blocked {
 				d.Blocked = false
-				a.setBlocked(d.IP, false)
+				a.applyBlock(d, false)
 			}
 			continue
 		} else if !d.UnlockUntil.IsZero() && !now.Before(d.UnlockUntil) {
 			d.UnlockUntil = time.Time{}
 		}
-		if d.Blocked || !a.deviceOnline(d) {
+		if d.Blocked {
+			// 手机重连换了 IP：按 MAC 继续封，同时补上新 IP
+			if !sameAddrs(d.BlockAddrs, d.Addrs) {
+				a.applyBlock(d, true)
+			}
+			continue
+		}
+		if !a.deviceOnline(d) {
 			continue
 		}
 		bytes := counters[d.MAC]
@@ -760,7 +1013,7 @@ func (a *App) tick() {
 			d.UsedSec = d.Policy.Minutes * 60
 			d.Blocked = true
 			d.QuizPending = true
-			a.setBlocked(d.IP, true)
+			a.applyBlock(d, true)
 			d.Quiz = a.newQuizFor(d.Policy)
 			d.QuizAt = time.Now()
 			a.addLog("lock", fmt.Sprintf("%s 使用满 %d 分钟，已断网，等待答题", a.name(d), d.Policy.Minutes))
@@ -880,7 +1133,7 @@ func (a *App) mergeByHost() {
 				o.QuizPending = false
 				o.Quiz = nil
 				if keep.IP != "" {
-					a.setBlocked(keep.IP, keep.Blocked)
+					a.applyBlock(keep, keep.Blocked)
 				}
 			}
 			o.Ignored = true
@@ -992,6 +1245,7 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(views, func(i, j int) bool {
 		return views[i].UsedSec > views[j].UsedSec
 	})
+	v4, v6 := a.lanAddrs()
 	writeJSON(w, 200, map[string]interface{}{
 		"devices":      views,
 		"config":       a.cfg,
@@ -999,6 +1253,8 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 		"version":      appVersion,
 		"demo":         a.demo,
 		"nftAvailable": a.nftAvailable() || a.demo || a.dryRun,
+		"offload":      a.offload,
+		"lanAddrs":     append(v4, v6...),
 		"serverNow":    time.Now(),
 	})
 }
@@ -1071,7 +1327,7 @@ func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
 	if d.Round == 0 {
 		d.Round = 1
 	}
-	a.setBlocked(d.IP, false)
+	a.applyBlock(d, false)
 	mode := fmt.Sprintf("%d 道题", req.Count)
 	if req.Random {
 		mode = fmt.Sprintf("随机 %d 道题", req.Count)
@@ -1123,7 +1379,7 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		d.UsedSec = d.Policy.Minutes * 60
 		d.Quiz = a.newQuizFor(d.Policy)
 		d.QuizAt = time.Now()
-		a.setBlocked(d.IP, true)
+		a.applyBlock(d, true)
 		a.addLog("lock", fmt.Sprintf("家长手动断网：%s", a.name(d)))
 		a.logf("info", "家长手动断网：%s", a.name(d))
 	case "unlock":
@@ -1136,12 +1392,12 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		d.UsedSec = 0
 		d.LastBytes = 0
 		d.UnlockUntil = time.Now().Add(time.Duration(m) * time.Minute)
-		a.setBlocked(d.IP, false)
+		a.applyBlock(d, false)
 		a.addLog("unlock", fmt.Sprintf("家长临时放行 %s %d 分钟", a.name(d), m))
 		a.logf("info", "家长临时放行 %s %d 分钟", a.name(d), m)
 	case "reset":
 		if d.Blocked {
-			a.setBlocked(d.IP, false)
+			a.applyBlock(d, false)
 		}
 		d.Policy = nil
 		d.UsedSec = 0
@@ -1154,7 +1410,7 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		d.Ignored = body.On
 		if d.Ignored && d.Blocked {
 			d.Blocked = false
-			a.setBlocked(d.IP, false)
+			a.applyBlock(d, false)
 		}
 	default:
 		writeJSON(w, 400, map[string]string{"error": "未知操作"})
@@ -1214,6 +1470,9 @@ func (a *App) ensureNft() bool {
 }
 
 func (a *App) handleRepair(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	a.ensureNoFlowOffload()
+	a.mu.Unlock()
 	ok := a.ensureNft()
 	if ok {
 		a.mu.Lock()
@@ -1250,7 +1509,7 @@ func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 			if d.Blocked {
 				d.Blocked = false
 				d.QuizPending = false
-				a.setBlocked(d.IP, false)
+				a.applyBlock(d, false)
 			}
 		}
 	} else {
@@ -1412,7 +1671,7 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	d.Passed++
 	d.Correct += len(qs)
 	d.Attempts = 0
-	a.setBlocked(d.IP, false)
+	a.applyBlock(d, false)
 	a.addLog("pass", fmt.Sprintf("%s 全部答对，解锁并重新计时 %d 分钟", a.name(d), d.Policy.Minutes))
 	a.logf("info", "%s 答对 %d 题，解锁，下一轮 %d 分钟", a.name(d), len(qs), d.Policy.Minutes)
 	_ = a.save()
@@ -1501,7 +1760,9 @@ func main() {
 		a.addLog("info", "系统启动，管控已开启")
 	}
 	if !a.demo {
+		a.ensureNoFlowOffload()
 		a.syncNft()
+		a.nftSig = a.nftSignature()
 	}
 	if a.state.Logs == nil {
 		a.state.Logs = []LogEntry{}
