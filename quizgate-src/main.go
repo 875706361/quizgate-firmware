@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.0"
+var appVersion = "1.5.1"
 
 const nftTable = "quizgate"
 
@@ -75,8 +75,12 @@ type Device struct {
 	LastBytes   uint64     `json:"lastBytes"`
 	Quiz        []Question `json:"quiz,omitempty"`
 	QuizAt      time.Time  `json:"quizAt"`
-	Addrs       []string   `json:"-"`                    // 当前邻居表里的全部 IP（v4+v6）
-	BlockAddrs  []string   `json:"blockAddrs,omitempty"` // 断网时下发的 IP，放行时按它清理
+	OldMACs     []string   `json:"oldMacs,omitempty"`     // 同一台设备历史上用过的 MAC（随机 MAC 轮换）
+	Probation   bool       `json:"probation,omitempty"`   // 新设备试用期：试用结束后按默认时长
+	AutoAdopted bool       `json:"autoAdopted,omitempty"` // 是否由「自动纳管」创建
+	MergedInto  string     `json:"mergedInto,omitempty"`  // 被并入哪台设备（历史 MAC 又出现时并回去）
+	Addrs       []string   `json:"-"`                     // 当前邻居表里的全部 IP（v4+v6）
+	BlockAddrs  []string   `json:"blockAddrs,omitempty"`  // 断网时下发的 IP，放行时按它清理
 }
 
 type LogEntry struct {
@@ -89,6 +93,10 @@ type State struct {
 	Devices map[string]*Device `json:"devices"`
 	Logs    []LogEntry         `json:"logs"`
 	Day     string             `json:"day"`
+
+	// 试用额度按天累计，跨 MAC 轮换共用，防止「换 MAC 反复领试用」
+	GraceDay      string `json:"graceDay"`
+	GraceSpentSec int    `json:"graceSpentSec"`
 }
 
 type Config struct {
@@ -99,6 +107,11 @@ type Config struct {
 	PortalPort     int                 `json:"portalPort"`
 	Level          string              `json:"level"` // 上次选择的难度：k / p
 	Types          map[string][]string `json:"types"` // 每个难度上次勾选的题型
+
+	// 防「随机 MAC 逃逸」：手机开着私有 Wi-Fi 地址时每次换 MAC 就是一台"新设备"
+	AutoManage        bool `json:"autoManage"`        // 新设备自动纳管
+	NewDeviceGraceMin int  `json:"newDeviceGraceMin"` // 新设备先给几分钟试用，0 = 立即答题
+	Schema            int  `json:"schema"`            // 配置迁移版本
 }
 
 type App struct {
@@ -590,7 +603,10 @@ func (a *App) syncNft() {
 		if !d.Blocked || d.MAC == "" {
 			continue
 		}
-		full += fmt.Sprintf("add element netdev %s blocked_macs { %s timeout 12h }\n", nftDevTable, d.MAC)
+		// 历史 MAC 一并封上：手机换回旧随机 MAC 也上不了网
+		for _, mac := range a.blockMACs(d) {
+			full += fmt.Sprintf("add element netdev %s blocked_macs { %s timeout 12h }\n", nftDevTable, mac)
+		}
 		for _, ip := range d.BlockAddrs {
 			full += elemCmd("add", ip, " timeout 12h")
 		}
@@ -622,8 +638,8 @@ func (a *App) applyBlock(d *Device, blocked bool) {
 	var lines []string
 	if blocked {
 		d.BlockAddrs = mergeAddrs(d.BlockAddrs, append([]string{d.IP}, d.Addrs...)...)
-		if d.MAC != "" {
-			lines = append(lines, fmt.Sprintf("add element netdev %s blocked_macs { %s timeout 12h }", nftDevTable, d.MAC))
+		for _, mac := range a.blockMACs(d) {
+			lines = append(lines, fmt.Sprintf("add element netdev %s blocked_macs { %s timeout 12h }", nftDevTable, mac))
 		}
 		for _, ip := range d.BlockAddrs {
 			if c := elemCmd("add", ip, " timeout 12h"); c != "" {
@@ -631,8 +647,8 @@ func (a *App) applyBlock(d *Device, blocked bool) {
 			}
 		}
 	} else {
-		if d.MAC != "" {
-			lines = append(lines, fmt.Sprintf("delete element netdev %s blocked_macs { %s }", nftDevTable, d.MAC))
+		for _, mac := range a.blockMACs(d) {
+			lines = append(lines, fmt.Sprintf("delete element netdev %s blocked_macs { %s }", nftDevTable, mac))
 		}
 		for _, ip := range d.BlockAddrs {
 			if c := elemCmd("delete", ip, ""); c != "" {
@@ -855,6 +871,24 @@ func (a *App) refreshDevices() {
 		}
 	}
 
+	// 之前合并掉的旧 MAC 又冒出来（设备换回去了）：并回原来那条记录，不能让它变成「不管控」
+	for _, d := range a.state.Devices {
+		if d.MergedInto == "" || time.Since(d.LastSeen) > 90*time.Second {
+			continue
+		}
+		if tgt := a.state.Devices[d.MergedInto]; tgt != nil && !tgt.Ignored {
+			a.absorbDevice(tgt, d)
+			continue
+		}
+		d.MergedInto = ""
+		d.Ignored = false
+		d.AutoAdopted = false
+	}
+
+	// 新设备自动纳管：随机 MAC / 刚接入的设备也逃不掉
+	for _, d := range a.state.Devices {
+		a.adoptDevice(d)
+	}
 	// 合并同一台设备因 MAC 变化产生的重复条目
 	a.mergeByHost()
 }
@@ -919,6 +953,14 @@ func (a *App) loadConfig() {
 	if a.cfg.PortalPort == 0 {
 		a.cfg.PortalPort = 8080
 	}
+	if a.cfg.Schema < 1 {
+		a.cfg.AutoManage = true
+		a.cfg.NewDeviceGraceMin = 5
+		a.cfg.Schema = 1
+	}
+	if a.cfg.NewDeviceGraceMin < 0 || a.cfg.NewDeviceGraceMin > 120 {
+		a.cfg.NewDeviceGraceMin = 5
+	}
 	a.cfg.Level = normLevel(a.cfg.Level)
 	if a.cfg.Types == nil {
 		a.cfg.Types = map[string][]string{}
@@ -946,6 +988,13 @@ func (a *App) tick() {
 	if sig := a.nftSignature(); sig != a.nftSig {
 		a.syncNft()
 		a.nftSig = sig
+	}
+
+	// 试用额度每天清零（与新的一天是否清计时无关）
+	today0 := time.Now().Format("2006-01-02")
+	if a.state.GraceDay != today0 {
+		a.state.GraceDay = today0
+		a.state.GraceSpentSec = 0
 	}
 
 	// 午夜重置
@@ -1010,6 +1059,9 @@ func (a *App) tick() {
 		}
 		if active {
 			d.UsedSec += 3
+			if d.Probation {
+				a.state.GraceSpentSec += 3
+			}
 		}
 		if d.UsedSec >= d.Policy.Minutes*60 {
 			d.UsedSec = d.Policy.Minutes * 60
@@ -1064,6 +1116,10 @@ type deviceView struct {
 	Ignored      bool      `json:"ignored"`
 	UnlockUntil  time.Time `json:"unlockUntil"`
 	LastSeen     time.Time `json:"lastSeen"`
+	RandomMAC    bool      `json:"randomMac"`
+	Probation    bool      `json:"probation"`
+	AutoAdopted  bool      `json:"autoAdopted"`
+	OldMACs      []string  `json:"oldMacs,omitempty"`
 }
 
 func policyCount(p *Policy) int {
@@ -1109,8 +1165,8 @@ func quizQuestions(d *Device) []Question {
 func (a *App) mergeByHost() {
 	groups := map[string][]*Device{}
 	for _, d := range a.state.Devices {
-		h := strings.ToLower(strings.TrimSpace(d.Host))
-		if h == "" || h == "*" {
+		h := normalizeHost(d.Host)
+		if h == "" {
 			continue
 		}
 		groups[h] = append(groups[h], d)
@@ -1121,32 +1177,203 @@ func (a *App) mergeByHost() {
 		}
 		sort.Slice(list, func(i, j int) bool { return list[i].LastSeen.After(list[j].LastSeen) })
 		keep := list[0]
-		keep.Ignored = false
 		for _, o := range list[1:] {
-			if o.Policy != nil && keep.Policy == nil {
-				keep.Policy = o.Policy
-				keep.UsedSec = o.UsedSec
-				keep.Blocked = o.Blocked
-				keep.QuizPending = o.QuizPending
-				keep.Quiz = o.Quiz
-				keep.QuizAt = o.QuizAt
-				o.Policy = nil
-				o.Blocked = false
-				o.QuizPending = false
-				o.Quiz = nil
-				if keep.IP != "" {
-					a.applyBlock(keep, keep.Blocked)
-				}
-			}
-			o.Ignored = true
+			a.absorbDevice(keep, o)
 		}
 	}
+	a.inheritRotated()
 	// 清理 7 天没出现、也没规则的僵尸条目
 	for mac, d := range a.state.Devices {
 		if d.Policy == nil && time.Since(d.LastSeen) > 7*24*time.Hour {
 			delete(a.state.Devices, mac)
 		}
 	}
+}
+
+// adoptDevice 新设备自动纳管：先给少量试用时长，试用用完后按默认时长走。
+// 这样「换一个随机 MAC 就重新领一份额度」的漏洞就失效了。
+func (a *App) adoptDevice(d *Device) {
+	if a.demo || !a.cfg.Enabled || !a.cfg.AutoManage || d == nil {
+		return
+	}
+	if d.Ignored || d.Policy != nil || d.AutoAdopted {
+		return
+	}
+	if time.Since(d.LastSeen) > 10*time.Minute {
+		return
+	}
+	grace := a.cfg.NewDeviceGraceMin * 60
+	if grace > 0 {
+		if left := grace - a.state.GraceSpentSec; left < grace {
+			grace = left
+		}
+	}
+	if grace < 0 {
+		grace = 0
+	}
+	graceMin := grace / 60
+	if grace > 0 && graceMin == 0 {
+		graceMin = 1
+	}
+	d.Policy = &Policy{Minutes: graceMin, Level: a.cfg.Level, Random: true, RandCount: 3, PushedAt: time.Now()}
+	d.Probation = true
+	d.AutoAdopted = true
+	if d.Round == 0 {
+		d.Round = 1
+	}
+	a.logf("info", "新设备 %s（%s）自动纳管：先试用 %d 分钟（当天剩余试用额度 %d 分钟），之后每 %d 分钟答题", hostLabel(d), macKind(d.MAC), graceMin, grace, a.cfg.DefaultMinutes)
+}
+
+// absorbDevice 把 o 的状态并入 keep（同一台设备换了 MAC），然后用过的 MAC 记进历史，
+// 断网时历史 MAC 一起封，防止换回旧 MAC 继续上网。
+func (a *App) absorbDevice(keep, o *Device) {
+	if keep == nil || o == nil || keep == o {
+		return
+	}
+	if o.Policy != nil {
+		if keep.Policy == nil || (keep.Probation && !o.Probation) || o.UsedSec > keep.UsedSec {
+			keep.Policy = o.Policy
+			keep.UsedSec = o.UsedSec
+			keep.Round = o.Round
+			keep.Passed = o.Passed
+			keep.Correct = o.Correct
+			keep.WrongTotal = o.WrongTotal
+			keep.Attempts = o.Attempts
+			keep.Probation = o.Probation
+			keep.AutoAdopted = o.AutoAdopted
+			keep.Blocked = o.Blocked
+			keep.QuizPending = o.QuizPending
+			keep.Quiz = o.Quiz
+			keep.QuizAt = o.QuizAt
+			keep.UnlockUntil = o.UnlockUntil
+		} else if o.Blocked && !keep.Blocked {
+			keep.Blocked = true
+			keep.QuizPending = o.QuizPending
+			keep.Quiz = o.Quiz
+			keep.QuizAt = o.QuizAt
+		}
+	}
+	if o.Blocked {
+		keep.Blocked = true
+		if len(keep.Quiz) == 0 {
+			keep.Quiz = o.Quiz
+			keep.QuizAt = o.QuizAt
+			keep.QuizPending = o.QuizPending
+		}
+		if keep.UsedSec < o.UsedSec {
+			keep.UsedSec = o.UsedSec
+		}
+	}
+	if o.MAC != "" && !strings.EqualFold(o.MAC, keep.MAC) && !contains(keep.OldMACs, o.MAC) {
+		keep.OldMACs = append(keep.OldMACs, o.MAC)
+	}
+	for _, m := range o.OldMACs {
+		if !strings.EqualFold(m, keep.MAC) && !contains(keep.OldMACs, m) {
+			keep.OldMACs = append(keep.OldMACs, m)
+		}
+	}
+	o.Policy = nil
+	o.Blocked = false
+	o.QuizPending = false
+	o.Quiz = nil
+	o.UnlockUntil = time.Time{}
+	o.Ignored = true
+	o.MergedInto = keep.MAC
+	if keep.IP != "" {
+		a.applyBlock(keep, keep.Blocked)
+	}
+	a.logf("info", "同一台设备换了 MAC：%s → %s，计时与断网状态已继承", o.MAC, keep.MAC)
+}
+
+// inheritRotated 主机名拿不到（dnsmasq 里是 *）时的兜底：
+// 一台被锁的设备刚刚离线，紧接着出现一台随机 MAC 的新设备，就认为是同一台机器。
+func (a *App) inheritRotated() {
+	now := time.Now()
+	for _, d := range a.state.Devices {
+		if d.Ignored || !d.Probation || d.Passed > 0 || d.UsedSec > 60 {
+			continue
+		}
+		if now.Sub(d.LastSeen) > 10*time.Minute {
+			continue
+		}
+		var best *Device
+		ambiguous := false
+		for _, o := range a.state.Devices {
+			if o == d || o.Ignored || strings.EqualFold(o.MAC, d.MAC) {
+				continue
+			}
+			if now.Sub(o.LastSeen) > 20*time.Minute || a.deviceOnline(o) {
+				continue
+			}
+			sameIP := d.IP != "" && d.IP == o.IP
+			// 主机名相同，或者同一个 IP 上换了一台随机 MAC 的设备，都当同一台机器
+			if !sameHost(o.Host, d.Host) && !(sameIP && isRandomMAC(o.MAC) && isRandomMAC(d.MAC)) {
+				continue
+			}
+			if !o.Blocked && !o.QuizPending && !sameIP {
+				continue
+			}
+			if best != nil {
+				ambiguous = true
+				break
+			}
+			best = o
+		}
+		if best != nil && !ambiguous {
+			a.absorbDevice(d, best)
+			a.logf("info", "识别为同一台设备（MAC 轮换）：%s 的 %s → %s，直接继承断网状态", hostLabel(best), best.MAC, d.MAC)
+		}
+	}
+}
+
+// blockMACs 断网时要封的全部 MAC：当前 MAC + 这台设备用过的历史 MAC
+func (a *App) blockMACs(d *Device) []string {
+	out := make([]string, 0, len(d.OldMACs)+1)
+	if d.MAC != "" {
+		out = append(out, d.MAC)
+	}
+	for _, m := range d.OldMACs {
+		if m != "" && !strings.EqualFold(m, d.MAC) {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// isRandomMAC 判断是否是「本地管理地址」，即手机私有/随机 MAC
+func isRandomMAC(mac string) bool {
+	hw, err := net.ParseMAC(mac)
+	if err != nil || len(hw) < 1 {
+		return false
+	}
+	return hw[0]&0x02 != 0
+}
+
+func macKind(mac string) string {
+	if isRandomMAC(mac) {
+		return "随机 MAC"
+	}
+	return "固定 MAC"
+}
+
+func normalizeHost(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	if h == "" || h == "*" || h == "?" || h == "-" || strings.HasPrefix(h, "android-") && len(h) < 9 {
+		return ""
+	}
+	return h
+}
+
+func sameHost(a1, a2 string) bool {
+	x, y := normalizeHost(a1), normalizeHost(a2)
+	return x != "" && x == y
+}
+
+func hostLabel(d *Device) string {
+	if h := normalizeHost(d.Host); h != "" {
+		return d.Host
+	}
+	return d.MAC
 }
 
 func policyLevel(p *Policy) string {
@@ -1167,6 +1394,7 @@ func (a *App) view(d *Device) deviceView {
 		MAC: d.MAC, IP: d.IP, Host: d.Host, Online: a.deviceOnline(d),
 		UsedSec: d.UsedSec, Round: d.Round, Passed: d.Passed, Correct: d.Correct, WrongTotal: d.WrongTotal,
 		Blocked: d.Blocked, Ignored: d.Ignored, UnlockUntil: d.UnlockUntil, LastSeen: d.LastSeen,
+		RandomMAC: isRandomMAC(d.MAC), Probation: d.Probation, AutoAdopted: d.AutoAdopted, OldMACs: d.OldMACs,
 	}
 	if d.Policy != nil {
 		v.Minutes = d.Policy.Minutes
@@ -1325,6 +1553,7 @@ func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
 	d.Blocked = false
 	d.QuizPending = false
 	d.Quiz = nil
+	d.Probation = false
 	d.UnlockUntil = time.Time{}
 	if d.Round == 0 {
 		d.Round = 1
@@ -1501,7 +1730,12 @@ func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "默认时长不合法"})
 		return
 	}
+	if req.NewDeviceGraceMin < 0 || req.NewDeviceGraceMin > 120 {
+		writeJSON(w, 400, map[string]string{"error": "新设备试用时长需在 0-120 分钟"})
+		return
+	}
 	req.Level = normLevel(req.Level)
+	req.Schema = 1
 	if req.Types == nil {
 		req.Types = map[string][]string{}
 	}
@@ -1670,6 +1904,14 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	d.Quiz = nil
 	d.UsedSec = 0
 	d.LastBytes = 0
+	if d.Probation {
+		// 试用期结束：之后按家长设的默认时长走
+		d.Probation = false
+		if d.Policy != nil {
+			d.Policy.Minutes = a.cfg.DefaultMinutes
+		}
+		a.logf("info", "%s 试用期结束，之后每 %d 分钟答题一次", a.name(d), a.cfg.DefaultMinutes)
+	}
 	d.Round++
 	d.Passed++
 	d.Correct += len(qs)

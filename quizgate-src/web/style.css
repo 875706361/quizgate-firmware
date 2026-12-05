@@ -421,3 +421,10 @@ input{font:inherit}
 .diag-item i.bad{color:#d93025}
 .diag-item i.warn{color:#b26a00}
 .diag-bar .btn{margin-left:auto}
+
+/* 随机 MAC / 试用 / 合并标记 */
+.device-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+.tag { font-size: 11px; line-height: 1; padding: 3px 6px; border-radius: 6px; background: rgba(255,255,255,.08); color: #cbd5e1; }
+.tag-random { background: rgba(251,146,60,.16); color: #fdba74; }
+.tag-probation { background: rgba(56,189,248,.16); color: #7dd3fc; }
+.tag-merged { background: rgba(74,222,128,.14); color: #86efac; }

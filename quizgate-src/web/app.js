@@ -209,6 +209,11 @@ function renderDevices() {
         <div>
           <div class="device-name">${esc(d.host || "未知设备")}</div>
           <div class="device-ip">${esc(d.ip)} · ${esc(d.mac)}</div>
+          ${(d.randomMac || (d.oldMacs && d.oldMacs.length) || d.probation) ? `<div class="device-tags">
+            ${d.probation ? '<span class="tag tag-probation">试用中</span>' : ""}
+            ${d.randomMac ? '<span class="tag tag-random">随机 MAC</span>' : ""}
+            ${(d.oldMacs && d.oldMacs.length) ? `<span class="tag tag-merged" title="${esc(d.oldMacs.join("\n"))}">已合并 ${d.oldMacs.length} 个旧 MAC</span>` : ""}
+          </div>` : ""}
         </div>
         <span class="chip-status ${d.status}">${esc(d.statusText)}</span>
       </div>
@@ -216,8 +221,8 @@ function renderDevices() {
         <div class="ring-wrap">${ring}</div>
         <div class="device-facts">
           ${managed ? `
-            <div class="fact"><span class="k">已用</span><span>${fmtMin(d.usedSec)} / ${d.minutes} 分钟</span></div>
-            <div class="fact"><span class="k">规则</span><span>${levelName(d.level)} · 每 ${d.minutes} 分钟${d.mode === "random" ? `随机 ${d.randCount} 题` : `答 ${d.questions} 题`}</span></div>
+            <div class="fact"><span class="k">已用</span><span>${d.minutes > 0 ? `${fmtMin(d.usedSec)} / ${d.minutes} 分钟` : `${fmtMin(d.usedSec)} 分钟 · 试用额度已用完`}</span></div>
+            <div class="fact"><span class="k">规则</span><span>${levelName(d.level)} · ${d.minutes > 0 ? `每 ${d.minutes} 分钟` : "连上即答题"}${d.mode === "random" ? `随机 ${d.randCount} 题` : `答 ${d.questions} 题`}</span></div>
             <div class="fact"><span class="k">通过</span><span>${d.passed} 次 · 答对 ${d.correct || 0} · 答错 ${d.wrongTotal || 0} 题</span></div>
           ` : `
             <div class="fact"><span class="k">状态</span><b>自由上网</b></div>
@@ -517,6 +522,8 @@ function fillSettings() {
   $("#set-lan").value = state.config.lan || "br-lan";
   $("#set-minutes").value = state.config.defaultMinutes || 30;
   $("#set-reset").checked = !!state.config.resetMidnight;
+  $("#set-automanage").checked = state.config.autoManage !== false;
+  $("#set-grace").value = state.config.newDeviceGraceMin === undefined ? 5 : state.config.newDeviceGraceMin;
 }
 
 async function saveSettings() {
@@ -525,6 +532,8 @@ async function saveSettings() {
     lan: $("#set-lan").value.trim() || "br-lan",
     defaultMinutes: Number($("#set-minutes").value) || 30,
     resetMidnight: $("#set-reset").checked,
+    autoManage: $("#set-automanage").checked,
+    newDeviceGraceMin: Math.max(0, Math.min(120, Number($("#set-grace").value) || 0)),
     portalPort: state.config.portalPort || 8080,
   };
   try {
