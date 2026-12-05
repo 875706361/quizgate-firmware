@@ -12,7 +12,7 @@ define Package/quizgate
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Screen-time quiz gate for kids
-  DEPENDS:=+nftables-json +kmod-nft-nat +kmod-nft-core +conntrack-tools
+  DEPENDS:=+nftables-json +kmod-nft-nat +kmod-nft-core
   URL:=https://github.com/875706361/quizgate
 endef
 
