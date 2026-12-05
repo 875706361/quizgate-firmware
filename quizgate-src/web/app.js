@@ -105,6 +105,8 @@ async function refresh() {
     state.nftOk = !!data.nftAvailable;
     state.offload = data.offload || "";
     state.lanAddrs = data.lanAddrs || [];
+    state.bank = data.bank || {};
+    renderBankOnline();
     renderStats();
     renderDevices();
     renderLogs();
@@ -535,6 +537,7 @@ async function saveSettings() {
     autoManage: $("#set-automanage").checked,
     newDeviceGraceMin: Math.max(0, Math.min(120, Number($("#set-grace").value) || 0)),
     portalPort: state.config.portalPort || 8080,
+    bankUrl: $("#bank-url") ? $("#bank-url").value.trim() : (state.config.bankUrl || ""),
   };
   try {
     await api("/api/config", { method: "POST", body: JSON.stringify(body) });
@@ -650,6 +653,29 @@ function bind() {
   });
   $("#reroll").addEventListener("click", async () => { await loadBank(); toast("换了一批新题目"); });
   $("#bank-regen").addEventListener("click", async () => { await loadBank(); });
+  $("#bank-update").addEventListener("click", async () => {
+    const url = $("#bank-url").value.trim();
+    if (!url) { toast("先填题库地址"); return; }
+    const btn = $("#bank-update");
+    btn.disabled = true; btn.textContent = "更新中…";
+    try {
+      const r = await api("/api/bank/online", { method: "POST", body: JSON.stringify({ action: "update", url }) });
+      state.bank = r.bank || {}; state.config.bankUrl = url;
+      renderBankOnline();
+      await loadBank();
+      toast(`在线题库已更新：${(r.bank && r.bank.count) || 0} 道题`);
+    } catch (e) { toast(e.message); }
+    btn.disabled = false; btn.textContent = "立即更新";
+  });
+  $("#bank-clear").addEventListener("click", async () => {
+    try {
+      await api("/api/bank/online", { method: "POST", body: JSON.stringify({ action: "clear" }) });
+      state.bank = {}; state.config.bankUrl = ""; $("#bank-url").value = "";
+      renderBankOnline();
+      await loadBank();
+      toast("已停用在线题库，改用内置题库");
+    } catch (e) { toast(e.message); }
+  });
   $("#save-settings").addEventListener("click", saveSettings);
   $("#repair-nft").addEventListener("click", repairNft);
   $("#warn-repair").addEventListener("click", repairNft);
@@ -669,3 +695,17 @@ bind();
 switchView("overview");
 refresh();
 setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+
+/* 在线题库状态 */
+function renderBankOnline() {
+  const el = $("#bank-online-state");
+  if (!el) return;
+  const b = state.bank || {};
+  let txt = "未启用（用内置题库）";
+  if (b.busy) txt = "正在更新…";
+  else if (b.count) txt = `已加载 ${b.count} 道题 · ${b.version || ""} · ${b.updatedAt ? new Date(b.updatedAt).toLocaleString("zh-CN") : ""}`;
+  else if (b.url) txt = "地址已填，还没拉到题";
+  el.textContent = txt;
+  const inp = $("#bank-url");
+  if (inp && document.activeElement !== inp) inp.value = b.url || "";
+}

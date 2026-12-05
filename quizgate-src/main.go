@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.3"
+var appVersion = "1.5.4"
 
 const nftTable = "quizgate"
 
@@ -99,6 +99,17 @@ type State struct {
 	GraceDay      string         `json:"graceDay"`
 	GraceSpentSec int            `json:"graceSpentSec,omitempty"` // 旧版字段，仅兼容读取
 	GraceSpent    map[string]int `json:"graceSpent,omitempty"`
+
+	// 在线题库：家长端可点一下更新，程序也会每天自动拉一次
+	OnlineBank *OnlineBank `json:"onlineBank,omitempty"`
+}
+
+// OnlineBank 从服务器拉下来的题库
+type OnlineBank struct {
+	Version   string     `json:"version"`
+	UpdatedAt time.Time  `json:"updatedAt"`
+	Source    string     `json:"source"`
+	Questions []Question `json:"questions"`
 }
 
 type Config struct {
@@ -111,25 +122,27 @@ type Config struct {
 	Types          map[string][]string `json:"types"` // 每个难度上次勾选的题型
 
 	// 防「随机 MAC 逃逸」：手机开着私有 Wi-Fi 地址时每次换 MAC 就是一台"新设备"
-	AutoManage        bool `json:"autoManage"`        // 新设备自动纳管
-	NewDeviceGraceMin int  `json:"newDeviceGraceMin"` // 新设备先给几分钟试用，0 = 立即答题
-	Schema            int  `json:"schema"`            // 配置迁移版本
+	AutoManage        bool   `json:"autoManage"`        // 新设备自动纳管
+	NewDeviceGraceMin int    `json:"newDeviceGraceMin"` // 新设备先给几分钟试用，0 = 立即答题
+	BankURL           string `json:"bankUrl,omitempty"` // 在线题库地址（空 = 不联网）
+	Schema            int    `json:"schema"`            // 配置迁移版本
 }
 
 type App struct {
-	mu      sync.Mutex
-	cfg     Config
-	state   State
-	dataDir string
-	demo    bool
-	dryRun  bool
-	static  bool
-	started time.Time
-	lastNft time.Time
-	logMu   sync.Mutex
-	sysLogs []SysLog
-	nftSig  string
-	offload string
+	mu       sync.Mutex
+	cfg      Config
+	state    State
+	dataDir  string
+	demo     bool
+	dryRun   bool
+	static   bool
+	started  time.Time
+	lastNft  time.Time
+	logMu    sync.Mutex
+	sysLogs  []SysLog
+	nftSig   string
+	offload  string
+	bankBusy bool
 }
 
 // SysLog 运行日志：给家长/运维排查用，最多保留 500 条
@@ -983,6 +996,13 @@ func (a *App) loadConfig() {
 		a.cfg.NewDeviceGraceMin = 5
 		a.cfg.Schema = 3
 	}
+	// v4：默认挂上在线题库（留空=家长手动停用过，不覆盖）
+	if a.cfg.Schema < 4 {
+		if strings.TrimSpace(a.cfg.BankURL) == "" {
+			a.cfg.BankURL = defaultBankURL
+		}
+		a.cfg.Schema = 4
+	}
 	if a.cfg.NewDeviceGraceMin < 0 || a.cfg.NewDeviceGraceMin > 120 {
 		a.cfg.NewDeviceGraceMin = 5
 	}
@@ -1014,6 +1034,8 @@ func (a *App) tick() {
 		a.syncNft()
 		a.nftSig = sig
 	}
+
+	a.bankAutoRefresh()
 
 	// 试用额度每天清零（与新的一天是否清计时无关）
 	today0 := time.Now().Format("2006-01-02")
@@ -1172,7 +1194,7 @@ func (a *App) newQuizFor(p *Policy) []Question {
 		if n < 1 {
 			n = 5
 		}
-		return genBank(normLevel(p.Level), nil, n)
+		return a.mixBank(normLevel(p.Level), nil, n)
 	}
 	return append([]Question(nil), p.Questions...)
 }
@@ -1574,6 +1596,7 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 		"nftAvailable": a.nftAvailable() || a.demo || a.dryRun,
 		"offload":      a.offload,
 		"lanAddrs":     append(v4, v6...),
+		"bank":         a.bankView(),
 		"serverNow":    time.Now(),
 	})
 }
@@ -1755,7 +1778,7 @@ func (a *App) handleBank(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]interface{}{
-		"level": level, "questions": genBank(level, types, n),
+		"level": level, "questions": a.mixBank(level, types, n),
 	})
 }
 
@@ -1824,7 +1847,7 @@ func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.Level = normLevel(req.Level)
-	req.Schema = 1
+	req.Schema = configSchema
 	if req.Types == nil {
 		req.Types = map[string][]string{}
 	}
@@ -2122,6 +2145,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/api/push", a.handlePush)
 	mux.HandleFunc("/api/device/", a.handleDeviceAction)
 	mux.HandleFunc("/api/bank", a.handleBank)
+	mux.HandleFunc("/api/bank/online", a.handleBankOnline)
 	mux.HandleFunc("/api/config", a.handleConfig)
 	mux.HandleFunc("/api/repair", a.handleRepair)
 	mux.HandleFunc("/api/runtime-log", a.handleRuntimeLog)
@@ -2138,4 +2162,268 @@ func (a *App) routes() http.Handler {
 	}
 	mux.Handle("/", http.FileServer(http.FS(sub)))
 	return mux
+}
+
+// ------- 在线题库：家长端一键更新，程序每天自动拉一次 -------
+
+const bankMaxBytes = 4 << 20 // 题库文件上限 4MB，防止拉个视频回来
+
+// configSchema 当前配置版本；家长保存设置时必须原样带回，
+// 否则下次启动会重新跑迁移把 autoManage 之类的改动冲掉。
+const configSchema = 4
+
+// 默认在线题库：放在用户自己的更新通道上，拉不到就用内置生成题，不影响管控
+const defaultBankURL = "https://888888666.xyz/upd/quizgate/bank.json"
+
+func (a *App) bankView() map[string]interface{} {
+	out := map[string]interface{}{"url": a.cfg.BankURL, "busy": a.bankBusy}
+	if b := a.state.OnlineBank; b != nil {
+		out["version"] = b.Version
+		out["count"] = len(b.Questions)
+		out["updatedAt"] = b.UpdatedAt
+		out["source"] = b.Source
+	}
+	return out
+}
+
+func truncRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n])
+}
+
+// normalizeBank 洗一遍服务器给的题：缺字段、答案不在选项里的直接丢掉，
+// 宁可少几道题，也不能出现「怎么选都是错」的题。
+func normalizeBank(qs []Question) []Question {
+	out := make([]Question, 0, len(qs))
+	seen := map[string]bool{}
+	for _, q := range qs {
+		q.Prompt = truncRunes(strings.TrimSpace(q.Prompt), 120)
+		q.Visual = truncRunes(strings.TrimSpace(q.Visual), 200)
+		q.Hint = truncRunes(strings.TrimSpace(q.Hint), 80)
+		if q.Prompt == "" {
+			continue
+		}
+		if q.Type == "" {
+			q.Type = "count"
+		}
+		if _, ok := typeMeta[q.Type]; !ok {
+			continue
+		}
+		q.Label = typeLabel(q.Type)
+		if lv := strings.ToLower(strings.TrimSpace(q.Level)); lv != "k" && lv != "p" {
+			q.Level = typeLevel(q.Type)
+		} else {
+			q.Level = lv
+		}
+		opts := make([]string, 0, len(q.Options))
+		dup := map[string]bool{}
+		for _, o := range q.Options {
+			o = truncRunes(strings.TrimSpace(o), 40)
+			if o == "" || dup[o] {
+				continue
+			}
+			dup[o] = true
+			opts = append(opts, o)
+		}
+		if len(opts) < 2 || len(opts) > 6 {
+			continue
+		}
+		q.Options = opts
+		q.Answer = strings.TrimSpace(q.Answer)
+		ok := false
+		for _, o := range opts {
+			if o == q.Answer {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			continue
+		}
+		key := q.Prompt + "|" + q.Answer
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		if q.ID == "" {
+			q.ID = newID()
+		}
+		out = append(out, q)
+		if len(out) >= 400 {
+			break
+		}
+	}
+	return out
+}
+
+func fetchOnlineBank(url string) (*OnlineBank, error) {
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "quizgate/"+appVersion)
+	cl := &http.Client{Timeout: 15 * time.Second}
+	resp, err := cl.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("服务器返回 HTTP %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, bankMaxBytes))
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Version   string     `json:"version"`
+		Questions []Question `json:"questions"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, fmt.Errorf("不是合法的题库 JSON：%v", err)
+	}
+	qs := normalizeBank(raw.Questions)
+	if len(qs) == 0 {
+		return nil, fmt.Errorf("题库里没有可用题目（检查 prompt/options/answer）")
+	}
+	ver := strings.TrimSpace(raw.Version)
+	if ver == "" {
+		ver = time.Now().Format("20060102")
+	}
+	return &OnlineBank{Version: ver, UpdatedAt: time.Now(), Source: url, Questions: qs}, nil
+}
+
+// onlineBankPool 取当前难度下的在线题目
+func (a *App) onlineBankPool(level string) []Question {
+	b := a.state.OnlineBank
+	if b == nil || len(b.Questions) == 0 {
+		return nil
+	}
+	level = normLevel(level)
+	out := make([]Question, 0, len(b.Questions))
+	for _, q := range b.Questions {
+		if normLevel(q.Level) == level {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// mixBank 一半用在线题库、一半用内置生成：题库断网也不影响用，
+// 在线题够多时孩子也不容易背答案。
+func (a *App) mixBank(level string, types []string, n int) []Question {
+	out := genBank(level, types, n)
+	pool := a.onlineBankPool(level)
+	if len(pool) == 0 || n <= 0 || len(out) == 0 {
+		return out
+	}
+	rand.Shuffle(len(pool), func(i, j int) { pool[i], pool[j] = pool[j], pool[i] })
+	take := (n + 1) / 2
+	if take > len(pool) {
+		take = len(pool)
+	}
+	if take > len(out) {
+		take = len(out)
+	}
+	key := func(q Question) string {
+		return q.Prompt + "|" + q.Visual + "|" + strings.Join(q.Options, ",")
+	}
+	have := map[string]bool{}
+	for _, q := range out {
+		have[key(q)] = true
+	}
+	positions := rand.Perm(len(out))
+	pi := 0
+	for i := 0; i < take && pi < len(pool); i++ {
+		for pi < len(pool) && have[key(pool[pi])] {
+			pi++
+		}
+		if pi >= len(pool) {
+			break
+		}
+		out[positions[i]] = pool[pi]
+		have[key(pool[pi])] = true
+		pi++
+	}
+	return out
+}
+
+// bankAutoRefresh 每天拉一次；离开 tick 的锁，避免网络卡住管控
+func (a *App) bankAutoRefresh() {
+	url := strings.TrimSpace(a.cfg.BankURL)
+	if url == "" || a.bankBusy || a.demo {
+		return
+	}
+	if b := a.state.OnlineBank; b != nil && b.Source == url && time.Since(b.UpdatedAt) < 24*time.Hour {
+		return
+	}
+	a.bankBusy = true
+	go func(u string) {
+		nb, err := fetchOnlineBank(u)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.bankBusy = false
+		if err != nil {
+			a.logf("warn", "在线题库拉取失败：%v", err)
+			return
+		}
+		a.state.OnlineBank = nb
+		_ = a.save()
+		a.logf("info", "在线题库已更新：%s，共 %d 道题", nb.Version, len(nb.Questions))
+	}(url)
+}
+
+func (a *App) handleBankOnline(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		a.mu.Lock()
+		v := a.bankView()
+		a.mu.Unlock()
+		writeJSON(w, 200, v)
+		return
+	}
+	var req struct {
+		Action string `json:"action"`
+		URL    string `json:"url"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
+		return
+	}
+	if req.Action == "clear" {
+		a.mu.Lock()
+		a.state.OnlineBank = nil
+		a.cfg.BankURL = ""
+		a.saveConfig()
+		_ = a.save()
+		a.mu.Unlock()
+		writeJSON(w, 200, map[string]interface{}{"ok": true, "bank": map[string]interface{}{"url": ""}})
+		return
+	}
+	url := strings.TrimSpace(req.URL)
+	if url == "" {
+		a.mu.Lock()
+		url = a.cfg.BankURL
+		a.mu.Unlock()
+	}
+	if !strings.HasPrefix(url, "http://") && !strings.HasPrefix(url, "https://") {
+		writeJSON(w, 400, map[string]string{"error": "题库地址要以 http:// 或 https:// 开头"})
+		return
+	}
+	nb, err := fetchOnlineBank(url)
+	if err != nil {
+		writeJSON(w, 502, map[string]string{"error": "拉取失败：" + err.Error()})
+		return
+	}
+	a.mu.Lock()
+	a.cfg.BankURL = url
+	a.saveConfig()
+	a.state.OnlineBank = nb
+	_ = a.save()
+	a.logf("info", "在线题库已更新：%s，共 %d 道题", nb.Version, len(nb.Questions))
+	v := a.bankView()
+	a.mu.Unlock()
+	writeJSON(w, 200, map[string]interface{}{"ok": true, "bank": v})
 }

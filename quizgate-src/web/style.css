@@ -428,3 +428,9 @@ input{font:inherit}
 .tag-random { background: rgba(251,146,60,.16); color: #fdba74; }
 .tag-probation { background: rgba(56,189,248,.16); color: #7dd3fc; }
 .tag-merged { background: rgba(74,222,128,.14); color: #86efac; }
+
+/* 在线题库 */
+.bank-online { margin-top: 18px; }
+.bo-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+.bo-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.bo-row .input { flex: 1 1 260px; min-width: 0; }
