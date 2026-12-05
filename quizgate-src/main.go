@@ -529,9 +529,11 @@ func (a *App) ruleset() string {
 	if len(v6) > 0 {
 		sb.WriteString("\t\tether saddr @blocked_macs ip6 daddr { " + strings.Join(v6, ", ") + " } accept\n")
 	}
-	sb.WriteString("\t\tether saddr @blocked_macs tcp dport 80 accept\n")
-	sb.WriteString("\t\tether saddr @blocked_macs udp dport 53 accept\n")
-	sb.WriteString("\t\tether saddr @blocked_macs tcp dport 53 accept\n")
+	// 只有 IPv4 放行 80/53（交给 prerouting 重定向到答题页）；IPv6 一律丢，
+	// 否则手机会优先走 IPv6，直接绕过封锁。
+	sb.WriteString("\t\tether saddr @blocked_macs ip saddr 0.0.0.0/0 tcp dport 80 accept\n")
+	sb.WriteString("\t\tether saddr @blocked_macs ip saddr 0.0.0.0/0 udp dport 53 accept\n")
+	sb.WriteString("\t\tether saddr @blocked_macs ip saddr 0.0.0.0/0 tcp dport 53 accept\n")
 	sb.WriteString("\t\tether saddr @blocked_macs counter drop\n")
 	sb.WriteString("\t}\n}\n")
 
@@ -1376,6 +1378,7 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		}
 		d.Blocked = true
 		d.QuizPending = true
+		d.UnlockUntil = time.Time{} // 手动断网优先于之前的临时放行
 		d.UsedSec = d.Policy.Minutes * 60
 		d.Quiz = a.newQuizFor(d.Policy)
 		d.QuizAt = time.Now()
@@ -1705,7 +1708,7 @@ func (a *App) handleProbe(w http.ResponseWriter, r *http.Request) {
 }
 
 func main() {
-	listen := flag.String("listen", ":8080", "监听地址")
+	listen := flag.String("listen", "[::]:8080", "监听地址")
 	dataDir := flag.String("data", "/etc/quizgate", "数据目录")
 	demo := flag.Bool("demo", false, "演示模式（不需要路由器环境）")
 	dryRun := flag.Bool("dry-run", false, "只打印 nft 规则不执行")
