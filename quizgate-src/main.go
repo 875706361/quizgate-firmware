@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.4"
+var appVersion = "1.5.5"
 
 const nftTable = "quizgate"
 
@@ -143,6 +143,11 @@ type App struct {
 	nftSig   string
 	offload  string
 	bankBusy bool
+
+	// Wi-Fi 关联表：只有真正连着 Wi-Fi 的终端才算「在线」，离开就隐藏
+	wifiAssoc map[string]bool
+	wifiKnown bool
+	wifiAt    time.Time
 }
 
 // SysLog 运行日志：给家长/运维排查用，最多保留 500 条
@@ -1023,11 +1028,142 @@ func (a *App) deviceOnline(d *Device) bool {
 	return time.Since(d.LastSeen) < 150*time.Second
 }
 
+// wifiSysfs 无线接口信息目录；测试时可用环境变量指到假目录
+func wifiSysfs() string {
+	if v := os.Getenv("QUIZGATE_WIFI_SYSFS"); v != "" {
+		return v
+	}
+	return "/sys/class/net"
+}
+
+// wifiIfaces 列出所有带无线物理设备的接口（不依赖 iw 是否存在）
+func wifiIfaces() []string {
+	root := wifiSysfs()
+	ents, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range ents {
+		name := e.Name()
+		if _, err := os.Stat(filepath.Join(root, name, "phy80211")); err != nil {
+			continue
+		}
+		// 只算 AP/主接口，mesh/客户端口没有 station
+		if b, err := os.ReadFile(filepath.Join(root, name, "type")); err == nil {
+			if strings.TrimSpace(string(b)) != "1" { // ARPHRD_ETHER，mesh 点对点是 2
+				continue
+			}
+		}
+		if strings.Contains(name, "-mesh") || strings.Contains(name, "-sta") || strings.HasPrefix(name, "mesh") {
+			continue
+		}
+		out = append(out, name)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// stationsOf 取一个接口上已经关联（连上 Wi-Fi）的终端 MAC
+func stationsOf(iface string) (map[string]bool, bool) {
+	out := map[string]bool{}
+	if b, err := exec.Command("iw", "dev", iface, "station", "dump").Output(); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 2 && f[0] == "Station" {
+				if _, e := net.ParseMAC(f[1]); e == nil {
+					out[strings.ToUpper(f[1])] = true
+				}
+			}
+		}
+		return out, true
+	}
+	// 精简固件可能只带 iwinfo
+	if b, err := exec.Command("iwinfo", iface, "assoclist").Output(); err == nil {
+		for _, line := range strings.Split(string(b), "\n") {
+			f := strings.Fields(line)
+			if len(f) >= 1 {
+				if _, e := net.ParseMAC(f[0]); e == nil {
+					out[strings.ToUpper(f[0])] = true
+				}
+			}
+		}
+		return out, true
+	}
+	return out, false
+}
+
+// refreshWifiAssoc 每 10 秒刷新一次 Wi-Fi 关联表；探测不到无线接口时退化为按流量判断在线
+func (a *App) refreshWifiAssoc() {
+	if time.Since(a.wifiAt) < 10*time.Second {
+		return
+	}
+	a.wifiAt = time.Now()
+	ifaces := wifiIfaces()
+	if len(ifaces) == 0 {
+		a.wifiAssoc, a.wifiKnown = nil, false
+		return
+	}
+	assoc := map[string]bool{}
+	ok := false
+	for _, ifc := range ifaces {
+		if m, good := stationsOf(ifc); good {
+			ok = true
+			for mac := range m {
+				assoc[mac] = true
+			}
+		}
+	}
+	a.wifiAssoc = assoc
+	a.wifiKnown = ok
+	// 无线关联就是在线的硬证据：刷新一下最后出现时间，避免「连着 Wi-Fi 却显示离线」
+	if ok {
+		now := time.Now()
+		for mac := range assoc {
+			if d := a.state.Devices[mac]; d != nil {
+				d.LastSeen = now
+			}
+		}
+	}
+}
+
+// wifiConnected 这台设备（含它换过的旧 MAC）此刻是否连在 Wi-Fi 上
+func (a *App) wifiConnected(d *Device) bool {
+	if d == nil || !a.wifiKnown {
+		return false
+	}
+	if a.wifiAssoc[d.MAC] {
+		return true
+	}
+	for _, m := range d.OldMACs {
+		if a.wifiAssoc[m] {
+			return true
+		}
+	}
+	// 被并进别人的历史条目：看目标设备
+	if d.MergedInto != "" {
+		return a.wifiConnected(a.state.Devices[d.MergedInto])
+	}
+	return false
+}
+
+// connected 只有连着 Wi-Fi 才算看得见；没有无线接口（软路由/有线）时按流量判断
+func (a *App) connected(d *Device) bool {
+	if a.demo {
+		return a.deviceOnline(d)
+	}
+	if !a.wifiKnown {
+		return a.deviceOnline(d)
+	}
+	return a.wifiConnected(d)
+}
+
 func (a *App) tick() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	if !a.demo {
+		a.refreshWifiAssoc()
 		a.refreshDevices()
 	}
 	if sig := a.nftSignature(); sig != a.nftSig {
@@ -1147,6 +1283,9 @@ type deviceView struct {
 	IP           string    `json:"ip"`
 	Host         string    `json:"host"`
 	Online       bool      `json:"online"`
+	Wifi         bool      `json:"wifi"`      // 此刻连着 Wi-Fi
+	Connected    bool      `json:"connected"` // 是否显示（没连着就隐藏）
+	Managed      bool      `json:"managed"`   // 是否设了规则（用于置顶/统计）
 	Status       string    `json:"status"`
 	StatusText   string    `json:"statusText"`
 	UsedSec      int       `json:"usedSec"`
@@ -1503,6 +1642,7 @@ func policyLevel(p *Policy) string {
 func (a *App) view(d *Device) deviceView {
 	v := deviceView{
 		MAC: d.MAC, IP: d.IP, Host: d.Host, Online: a.deviceOnline(d),
+		Wifi: a.wifiConnected(d), Connected: a.connected(d), Managed: d.Policy != nil,
 		UsedSec: d.UsedSec, Round: d.Round, Passed: d.Passed, Correct: d.Correct, WrongTotal: d.WrongTotal,
 		Blocked: d.Blocked, Ignored: d.Ignored, UnlockUntil: d.UnlockUntil, LastSeen: d.LastSeen,
 		RandomMAC: isRandomMAC(d.MAC), Probation: d.Probation, AutoAdopted: d.AutoAdopted, OldMACs: d.OldMACs,
@@ -1526,10 +1666,12 @@ func (a *App) view(d *Device) deviceView {
 	switch {
 	case d.Ignored:
 		v.Status, v.StatusText = "free", "不管控"
-	case d.Policy == nil:
-		v.Status, v.StatusText = "free", "未设置"
 	case d.Blocked:
 		v.Status, v.StatusText = "locked", "已断网 · 待答题"
+	case !v.Connected:
+		v.Status, v.StatusText = "offline", "未连接"
+	case d.Policy == nil:
+		v.Status, v.StatusText = "free", "未设置"
 	case !v.Online:
 		v.Status, v.StatusText = "offline", "离线"
 	case d.UsedSec == 0:
@@ -1584,6 +1726,10 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 		views = append(views, a.view(d))
 	}
 	sort.Slice(views, func(i, j int) bool {
+		mi, mj := views[i].Managed, views[j].Managed
+		if mi != mj {
+			return mi // 管控中的设备置顶
+		}
 		return views[i].UsedSec > views[j].UsedSec
 	})
 	v4, v6 := a.lanAddrs()
@@ -1597,6 +1743,7 @@ func (a *App) handleState(w http.ResponseWriter, r *http.Request) {
 		"offload":      a.offload,
 		"lanAddrs":     append(v4, v6...),
 		"bank":         a.bankView(),
+		"wifiKnown":    a.wifiKnown,
 		"serverNow":    time.Now(),
 	})
 }

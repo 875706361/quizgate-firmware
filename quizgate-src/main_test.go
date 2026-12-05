@@ -1,0 +1,719 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newTestApp(t *testing.T) *App {
+	t.Helper()
+	a := &App{
+		dataDir: t.TempDir(), demo: true, dryRun: true,
+		state: State{Devices: map[string]*Device{}},
+		cfg:   Config{Enabled: true, LAN: "br-lan", DefaultMinutes: 30, PortalPort: 8080},
+	}
+	a.state.Devices["AA:BB:CC:DD:EE:01"] = &Device{
+		MAC: "AA:BB:CC:DD:EE:01", IP: "192.168.1.50", Host: "测试平板", LastSeen: time.Now(), Round: 1,
+	}
+	return a
+}
+
+func doJSON(t *testing.T, srv *httptest.Server, method, path, body string, remote string) (*http.Response, map[string]interface{}) {
+	t.Helper()
+	req, _ := http.NewRequest(method, srv.URL+path, bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	if remote != "" {
+		req.RemoteAddr = remote
+	}
+	res, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatalf("%s %s: %v", method, path, err)
+	}
+	defer res.Body.Close()
+	var out map[string]interface{}
+	_ = json.NewDecoder(res.Body).Decode(&out)
+	return res, out
+}
+
+func TestQuestionBank(t *testing.T) {
+	for _, level := range []string{"k", "p"} {
+		for _, typ := range levelTypes[level] {
+			for i := 0; i < 80; i++ {
+				q := genQuestion(typ)
+				if q.Prompt == "" || q.Answer == "" || q.Hint == "" || len(q.Options) < 2 {
+					t.Fatalf("%s 生成的题目不完整: %+v", typ, q)
+				}
+				if !contains(q.Options, q.Answer) {
+					t.Fatalf("%s 答案 %q 不在选项 %v 中", typ, q.Answer, q.Options)
+				}
+				if q.Level != level {
+					t.Fatalf("%s 难度应为 %s，实际 %s", typ, level, q.Level)
+				}
+				if q.Label != typeMeta[typ].Label {
+					t.Fatalf("%s 标签错误: %q", typ, q.Label)
+				}
+				seen := map[string]bool{}
+				for _, o := range q.Options {
+					if seen[o] {
+						t.Fatalf("%s 选项重复: %v", typ, q.Options)
+					}
+					seen[o] = true
+				}
+			}
+		}
+	}
+
+	// 小学题不能超出教学范围
+	for i := 0; i < 60; i++ {
+		q := genQuestion("mul")
+		n, _ := strconv.Atoi(q.Answer)
+		if n < 4 || n > 81 {
+			t.Fatalf("乘法口诀超出 1~9：%s", q.Answer)
+		}
+		q = genQuestion("div")
+		if n, err := strconv.Atoi(q.Answer); err != nil || n < 1 || n > 9 {
+			t.Fatalf("表内除法商应在 1~9：%v", q)
+		}
+	}
+
+	// 难度隔离：幼儿园题库不会混进小学题，反之亦然
+	for _, q := range genBank("k", nil, 30) {
+		if q.Level != "k" {
+			t.Fatalf("幼儿园题库混入 %s 题", q.Level)
+		}
+	}
+	for _, q := range genBank("p", nil, 30) {
+		if q.Level != "p" {
+			t.Fatalf("小学题库混入 %s 题", q.Level)
+		}
+	}
+	// 传错题型时回落到该难度默认题型，而不是报错
+	for _, q := range genBank("k", []string{"mul", "div"}, 5) {
+		if q.Level != "k" {
+			t.Fatalf("难度回落失败: %+v", q)
+		}
+	}
+
+	bank := genBank("k", nil, 12)
+	if len(bank) != 12 {
+		t.Fatalf("题库数量错误: %d", len(bank))
+	}
+	ids := map[string]bool{}
+	for _, q := range bank {
+		if ids[q.ID] {
+			t.Fatalf("题目 ID 重复: %s", q.ID)
+		}
+		ids[q.ID] = true
+	}
+	if len(genBank("k", []string{"bogus"}, 3)) != 3 {
+		t.Fatal("未知题型应回落到默认")
+	}
+}
+
+func TestPushValidation(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	qs := genBank("k", []string{"count"}, 2)
+	good := map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "minutes": 30, "questions": qs}
+
+	b, _ := json.Marshal(good)
+	res, _ := doJSON(t, srv, "POST", "/api/push", string(b), "")
+	if res.StatusCode != 200 {
+		t.Fatalf("正常推送失败: %d", res.StatusCode)
+	}
+
+	cases := []map[string]interface{}{
+		{"mac": "AA:BB:CC:DD:EE:01", "minutes": 0, "questions": qs},
+		{"mac": "AA:BB:CC:DD:EE:01", "minutes": 30, "questions": []Question{}},
+		{"mac": "AA:BB:CC:DD:EE:01", "minutes": 30, "questions": []map[string]interface{}{{"prompt": "x", "options": []string{"1"}, "answer": "1"}}},
+		{"mac": "AA:BB:CC:DD:EE:01", "minutes": 30, "questions": []map[string]interface{}{{"prompt": "x", "options": []string{"1", "2"}, "answer": "3"}}},
+		{"mac": "不存在", "minutes": 30, "questions": qs},
+	}
+	for i, c := range cases {
+		b, _ := json.Marshal(c)
+		res, _ := doJSON(t, srv, "POST", "/api/push", string(b), "")
+		if res.StatusCode == 200 {
+			t.Fatalf("第 %d 个非法请求被接受了", i+1)
+		}
+	}
+}
+
+func TestLockAnswerUnlockFlow(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+
+	qs := genBank("k", []string{"count", "add", "shape"}, 3)
+	b, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "minutes": 30, "questions": qs})
+	if res, _ := doJSON(t, srv, "POST", "/api/push", string(b), ""); res.StatusCode != 200 {
+		t.Fatalf("推送失败: %d", res.StatusCode)
+	}
+
+	// 家长手动断网
+	if res, _ := doJSON(t, srv, "POST", "/api/device/AA:BB:CC:DD:EE:01/lock", "{}", ""); res.StatusCode != 200 {
+		t.Fatalf("锁定失败: %d", res.StatusCode)
+	}
+
+	// 孩子端拿到题目，但不能拿到答案
+	res, quiz := doJSON(t, srv, "GET", "/api/quiz?mac=AA:BB:CC:DD:EE:01", "", "192.168.1.50:5555")
+	if res.StatusCode != 200 || quiz["state"] != "locked" {
+		t.Fatalf("答题页状态错误: %v", quiz)
+	}
+	list := quiz["questions"].([]interface{})
+	if len(list) != 3 {
+		t.Fatalf("题目数量错误: %d", len(list))
+	}
+	for _, it := range list {
+		m := it.(map[string]interface{})
+		for _, opt := range m["options"].([]interface{}) {
+			_ = opt
+		}
+		if _, leaked := m["answer"]; leaked {
+			t.Fatal("答案泄露给客户端了")
+		}
+	}
+
+	// 单题判定接口
+	first := qs[0]
+	cb, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "id": first.ID, "choice": first.Answer})
+	_, chk := doJSON(t, srv, "POST", "/api/quiz/check", string(cb), "")
+	if chk["ok"] != true {
+		t.Fatalf("正确答案应判对: %v", chk)
+	}
+	wrongChoice := first.Options[0]
+	if wrongChoice == first.Answer {
+		wrongChoice = first.Options[1]
+	}
+	cb, _ = json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "id": first.ID, "choice": wrongChoice})
+	_, chk = doJSON(t, srv, "POST", "/api/quiz/check", string(cb), "")
+	if chk["ok"] != false {
+		t.Fatalf("错误答案应判错: %v", chk)
+	}
+
+	// 先答错
+	answers := map[string]string{}
+	for _, q := range qs {
+		wrong := q.Options[0]
+		if wrong == q.Answer {
+			wrong = q.Options[1]
+		}
+		answers[q.ID] = wrong
+	}
+	bb, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "answers": answers})
+	_, out := doJSON(t, srv, "POST", "/api/quiz/submit", string(bb), "")
+	if out["ok"] != false {
+		t.Fatalf("错误答案不应解锁: %v", out)
+	}
+	if !a.state.Devices["AA:BB:CC:DD:EE:01"].Blocked {
+		t.Fatal("答错后设备应保持锁定")
+	}
+
+	// 全部答对
+	for _, q := range qs {
+		answers[q.ID] = q.Answer
+	}
+	bb, _ = json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "answers": answers})
+	_, out = doJSON(t, srv, "POST", "/api/quiz/submit", string(bb), "")
+	if out["ok"] != true {
+		t.Fatalf("正确答案应解锁: %v", out)
+	}
+	d := a.state.Devices["AA:BB:CC:DD:EE:01"]
+	if d.Blocked || d.QuizPending || d.UsedSec != 0 || d.Round != 2 || d.Passed != 1 {
+		t.Fatalf("解锁后状态不对: %+v", d)
+	}
+	// 答题接口不应该再给出题目
+	_, quiz2 := doJSON(t, srv, "GET", "/api/quiz?mac=AA:BB:CC:DD:EE:01", "", "192.168.1.50:5555")
+	if quiz2["state"] != "ok" {
+		t.Fatalf("解锁后应返回 ok: %v", quiz2)
+	}
+}
+
+func TestBudgetTurnsIntoLock(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	qs := genBank("k", []string{"count"}, 2)
+	b, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "minutes": 1, "questions": qs})
+	doJSON(t, srv, "POST", "/api/push", string(b), "")
+
+	a.mu.Lock()
+	a.state.Devices["AA:BB:CC:DD:EE:01"].UsedSec = 55
+	a.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		a.tick()
+	}
+	d := a.state.Devices["AA:BB:CC:DD:EE:01"]
+	if !d.Blocked || !d.QuizPending {
+		t.Fatalf("时间用满后应自动断网: %+v", d)
+	}
+	if d.UsedSec != 60 {
+		t.Fatalf("计时应封顶在 60 秒，实际 %d", d.UsedSec)
+	}
+	found := false
+	for _, l := range a.state.Logs {
+		if l.Kind == "lock" && strings.Contains(l.Text, "测试平板") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("缺少断网日志")
+	}
+}
+
+func TestCaptivePortalProbe(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	d := a.state.Devices["AA:BB:CC:DD:EE:01"]
+	// httptest 的连接来自 127.0.0.1，用它模拟被锁手机的源地址
+	d.IP = "127.0.0.1"
+
+	// 未锁定 → 204
+	res, _ := doJSON(t, srv, "GET", "/generate_204", "", "")
+	if res.StatusCode != 204 {
+		t.Fatalf("正常设备探测应 204，实际 %d", res.StatusCode)
+	}
+
+	// 锁定 → 302 跳到答题页
+	a.mu.Lock()
+	d.Policy = &Policy{Minutes: 30, Questions: genBank("k", []string{"count"}, 1)}
+	d.Blocked = true
+	d.QuizPending = true
+	a.mu.Unlock()
+	client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res2, err := client.Get(srv.URL + "/generate_204")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.StatusCode != 302 || res2.Header.Get("Location") != "/portal" {
+		t.Fatalf("被锁设备应跳转答题页，实际 %d %s", res2.StatusCode, res2.Header.Get("Location"))
+	}
+
+	// 不带 mac 参数，也要能凭来源 IP 认出设备
+	resQ, quiz := doJSON(t, srv, "GET", "/api/quiz", "", "")
+	if resQ.StatusCode != 200 || quiz["state"] != "locked" {
+		t.Fatalf("按来源 IP 识别设备失败: %v", quiz)
+	}
+
+	// 家长临时解锁
+	doJSON(t, srv, "POST", "/api/device/AA:BB:CC:DD:EE:01/unlock", `{"minutes":10}`, "")
+	res3, _ := client.Get(srv.URL + "/generate_204")
+	if res3.StatusCode != 204 {
+		t.Fatalf("临时解锁后应恢复 204，实际 %d", res3.StatusCode)
+	}
+	if d.UnlockUntil.Before(time.Now()) {
+		t.Fatal("临时解锁时间未生效")
+	}
+}
+
+func TestConfigSwitch(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	qs := genBank("k", []string{"count"}, 1)
+	b, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "minutes": 20, "questions": qs})
+	doJSON(t, srv, "POST", "/api/push", string(b), "")
+	doJSON(t, srv, "POST", "/api/device/AA:BB:CC:DD:EE:01/lock", "{}", "")
+
+	// 关闭总开关应释放所有设备
+	cfg := Config{Enabled: false, LAN: "br-lan", DefaultMinutes: 30, PortalPort: 8080}
+	cb, _ := json.Marshal(cfg)
+	if res, _ := doJSON(t, srv, "POST", "/api/config", string(cb), ""); res.StatusCode != 200 {
+		t.Fatalf("保存设置失败: %d", res.StatusCode)
+	}
+	if a.state.Devices["AA:BB:CC:DD:EE:01"].Blocked {
+		t.Fatal("关闭管控后设备应被释放")
+	}
+	// 非法默认时长
+	cb, _ = json.Marshal(Config{Enabled: true, LAN: "br-lan", DefaultMinutes: 0})
+	if res, _ := doJSON(t, srv, "POST", "/api/config", string(cb), ""); res.StatusCode == 200 {
+		t.Fatal("非法默认时长应被拒绝")
+	}
+}
+
+func TestStateShapeAndStatic(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	_, st := doJSON(t, srv, "GET", "/api/state", "", "")
+	if st["devices"] == nil || st["config"] == nil {
+		t.Fatalf("状态结构不完整: %v", st)
+	}
+	for _, p := range []string{"/", "/style.css", "/app.js", "/kid.js", "/portal"} {
+		res, err := srv.Client().Get(srv.URL + p)
+		if err != nil || res.StatusCode != 200 {
+			t.Fatalf("静态资源 %s 不可用: %v %d", p, err, res.StatusCode)
+		}
+		res.Body.Close()
+	}
+	// 未知设备不应 500
+	res, _ := doJSON(t, srv, "GET", "/api/quiz?mac=FF:FF:FF:FF:FF:FF", "", "10.0.0.9:1111")
+	if res.StatusCode != 404 {
+		t.Fatalf("未知设备应 404，实际 %d", res.StatusCode)
+	}
+}
+
+func TestLevelsAndPrefs(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+
+	// 小学题库只返回小学题
+	_, out := doJSON(t, srv, "GET", "/api/bank?level=p&count=9", "", "")
+	list := out["questions"].([]interface{})
+	if len(list) != 9 {
+		t.Fatalf("题目数量错误: %d", len(list))
+	}
+	for _, it := range list {
+		q := it.(map[string]interface{})
+		if q["level"] != "p" {
+			t.Fatalf("小学题库返回了 %v 题", q["level"])
+		}
+	}
+
+	// 推送小学题目，策略里要记住难度
+	primary := genBank("p", []string{"mul", "word", "seq"}, 3)
+	b, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "minutes": 20, "questions": primary})
+	if res, _ := doJSON(t, srv, "POST", "/api/push", string(b), ""); res.StatusCode != 200 {
+		t.Fatalf("小学题目推送失败: %d", res.StatusCode)
+	}
+	if a.state.Devices["AA:BB:CC:DD:EE:01"].Policy.Level != "p" {
+		t.Fatal("策略没有记住小学难度")
+	}
+	_, st := doJSON(t, srv, "GET", "/api/state", "", "")
+	dv := st["devices"].([]interface{})[0].(map[string]interface{})
+	if dv["level"] != "p" {
+		t.Fatalf("设备列表难度字段错误: %v", dv["level"])
+	}
+
+	// 家长选择的难度和题型会被记住（存在 config 里）
+	cfg := Config{Enabled: true, LAN: "br-lan", DefaultMinutes: 30, Level: "p",
+		Types: map[string][]string{"k": {"count", "shape"}, "p": {"mul"}}}
+	cb, _ := json.Marshal(cfg)
+	if res, _ := doJSON(t, srv, "POST", "/api/config", string(cb), ""); res.StatusCode != 200 {
+		t.Fatalf("保存难度偏好失败: %d", res.StatusCode)
+	}
+	_, st = doJSON(t, srv, "GET", "/api/state", "", "")
+	c := st["config"].(map[string]interface{})
+	if c["level"] != "p" {
+		t.Fatalf("难度偏好没保存: %v", c["level"])
+	}
+	types := c["types"].(map[string]interface{})["p"].([]interface{})
+	if len(types) != 1 || types[0] != "mul" {
+		t.Fatalf("题型偏好没保存: %v", types)
+	}
+}
+
+func TestRepairEndpoint(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	res, out := doJSON(t, srv, "POST", "/api/repair", "{}", "")
+	if res.StatusCode != 200 || out["ok"] != true {
+		t.Fatalf("演示环境依赖自检应通过: %v", out)
+	}
+	_, st := doJSON(t, srv, "GET", "/api/state", "", "")
+	if st["nftAvailable"] != true {
+		t.Fatalf("状态里应带依赖标记: %v", st["nftAvailable"])
+	}
+}
+
+func TestRandomQuizMode(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	mac := "AA:BB:CC:DD:EE:01"
+
+	body, _ := json.Marshal(map[string]interface{}{
+		"mac": mac, "minutes": 20, "level": "p", "random": true, "count": 5,
+	})
+	if res, _ := doJSON(t, srv, "POST", "/api/push", string(body), ""); res.StatusCode != 200 {
+		t.Fatalf("随机规则推送失败: %d", res.StatusCode)
+	}
+	if a.state.Devices[mac].Policy.Random != true || a.state.Devices[mac].Policy.RandCount != 5 {
+		t.Fatalf("随机策略没保存: %+v", a.state.Devices[mac].Policy)
+	}
+
+	// 手动锁定 → 生成 5 道小学题
+	if res, _ := doJSON(t, srv, "POST", "/api/device/"+mac+"/lock", "{}", ""); res.StatusCode != 200 {
+		t.Fatalf("锁定失败: %d", res.StatusCode)
+	}
+	a.mu.Lock()
+	first := append([]Question(nil), a.state.Devices[mac].Quiz...)
+	a.mu.Unlock()
+	if len(first) != 5 {
+		t.Fatalf("随机题目数量应为 5，实际 %d", len(first))
+	}
+	for _, q := range first {
+		if q.Level != "p" {
+			t.Fatalf("随机抽到非小学题: %+v", q)
+		}
+	}
+
+	// 全部答对解锁
+	answers := map[string]string{}
+	for _, q := range first {
+		answers[q.ID] = q.Answer
+	}
+	ab, _ := json.Marshal(map[string]interface{}{"mac": mac, "answers": answers})
+	_, out := doJSON(t, srv, "POST", "/api/quiz/submit", string(ab), "")
+	if out["ok"] != true {
+		t.Fatalf("随机题全部答对应解锁: %v", out)
+	}
+	if a.state.Devices[mac].Quiz != nil {
+		t.Fatal("解锁后应清空本轮题目")
+	}
+
+	// 再锁一次 → 题目重新随机，ID 不应完全相同
+	doJSON(t, srv, "POST", "/api/device/"+mac+"/lock", "{}", "")
+	a.mu.Lock()
+	second := append([]Question(nil), a.state.Devices[mac].Quiz...)
+	a.mu.Unlock()
+	if len(second) != 5 {
+		t.Fatalf("第二次随机题目数量错误: %d", len(second))
+	}
+	same := 0
+	for i := range first {
+		if i < len(second) && first[i].ID == second[i].ID {
+			same++
+		}
+	}
+	if same == 5 {
+		t.Fatal("第二次锁定的题目没有重新随机")
+	}
+}
+
+func TestRandomCountValidation(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	body, _ := json.Marshal(map[string]interface{}{
+		"mac": "AA:BB:CC:DD:EE:01", "minutes": 20, "level": "k", "random": true, "count": 99,
+	})
+	if res, _ := doJSON(t, srv, "POST", "/api/push", string(body), ""); res.StatusCode == 200 {
+		t.Fatal("随机数量 99 应被拒绝")
+	}
+}
+
+func TestDuplicateDeviceMerge(t *testing.T) {
+	a := newTestApp(t)
+	now := time.Now()
+	old := &Device{
+		MAC: "AA:BB:CC:DD:EE:11", IP: "192.168.1.60", Host: "小明的手机",
+		LastSeen: now.Add(-10 * time.Minute), UsedSec: 300, Blocked: true, QuizPending: true,
+		Policy: &Policy{Minutes: 30, Level: "k", Random: true, RandCount: 5},
+	}
+	newer := &Device{MAC: "AA:BB:CC:DD:EE:22", IP: "192.168.1.61", Host: "小明的手机", LastSeen: now}
+	a.state.Devices[old.MAC] = old
+	a.state.Devices[newer.MAC] = newer
+
+	a.mergeByHost()
+
+	if !old.Ignored {
+		t.Fatal("旧 MAC 应被标记隐藏")
+	}
+	if newer.Policy == nil || !newer.Policy.Random || newer.UsedSec != 300 || !newer.Blocked {
+		t.Fatalf("规则没有迁移到新 MAC: %+v", newer)
+	}
+	// 总览里只剩一台
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	_, st := doJSON(t, srv, "GET", "/api/state", "", "")
+	n := 0
+	for _, it := range st["devices"].([]interface{}) {
+		if it.(map[string]interface{})["host"] == "小明的手机" {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("重复设备应合并为 1 台，实际 %d", n)
+	}
+}
+
+func TestRuntimeLogAPI(t *testing.T) {
+	a := newTestApp(t)
+	a.logf("info", "测试日志 %d", 42)
+	a.logf("error", "出错了")
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+
+	_, out := doJSON(t, srv, "GET", "/api/runtime-log?limit=10", "", "")
+	logs, _ := out["logs"].([]interface{})
+	if len(logs) < 2 {
+		t.Fatalf("运行日志条数不足: %v", out)
+	}
+	first := logs[0].(map[string]interface{})
+	if first["msg"] != "测试日志 42" {
+		t.Fatalf("日志内容不对: %v", first)
+	}
+	_, filtered := doJSON(t, srv, "GET", "/api/runtime-log?level=error", "", "")
+	if n := len(filtered["logs"].([]interface{})); n != 1 {
+		t.Fatalf("按级别筛选错误: %d", n)
+	}
+}
+
+// 试用额度按「同一台设备（主机名）」归属：同一台机器换随机 MAC 不能重领，
+// 别的新设备（不同主机名）不该被牵连。
+func TestGracePoolPerHost(t *testing.T) {
+	a := newTestApp(t)
+	a.demo = false
+	a.cfg.Enabled = true
+	a.cfg.AutoManage = true
+	a.cfg.NewDeviceGraceMin = 5
+	a.state.GraceDay = time.Now().Format("2006-01-02")
+
+	dad := &Device{MAC: "AA:BB:CC:00:00:01", IP: "192.168.1.10", Host: "dad-phone", LastSeen: time.Now()}
+	kid := &Device{MAC: "AA:BB:CC:00:00:02", IP: "192.168.1.11", Host: "kid-phone", LastSeen: time.Now()}
+	kidRot := &Device{MAC: "AA:BB:CC:00:00:03", IP: "192.168.1.11", Host: "kid-phone", LastSeen: time.Now()}
+
+	a.adoptDevice(dad)
+	if dad.Policy == nil || dad.Policy.Minutes != 5 {
+		t.Fatalf("新设备应拿到 5 分钟试用: %+v", dad.Policy)
+	}
+	a.adoptDevice(kid)
+	if kid.Policy == nil || kid.Policy.Minutes != 5 {
+		t.Fatalf("另一台新设备不该被牵连: %+v", kid.Policy)
+	}
+
+	// 孩子的手机把当天额度用完
+	a.state.GraceSpent[graceBucket(kid)] = 300
+
+	// 换随机 MAC：不该再拿到额度
+	a.adoptDevice(kidRot)
+	if kidRot.Policy == nil || kidRot.Policy.Minutes != 0 {
+		t.Fatalf("同一台设备换 MAC 不该重领试用: %+v", kidRot.Policy)
+	}
+	if !kidRot.Probation || !kidRot.AutoAdopted {
+		t.Fatal("应标记为试用期+自动纳管，便于后续继承")
+	}
+
+	// 爸爸换新手机：主机名不同，应照常拿到试用
+	dad2 := &Device{MAC: "AA:BB:CC:00:00:04", IP: "192.168.1.12", Host: "dad-tablet", LastSeen: time.Now()}
+	a.adoptDevice(dad2)
+	if dad2.Policy == nil || dad2.Policy.Minutes != 5 {
+		t.Fatalf("不同主机名的新设备应有独立试用额度: %+v", dad2.Policy)
+	}
+}
+
+// autoManage 关闭时，新连上来的设备不管控；但同一 IP 上换个随机 MAC
+// 接着用，要继承断网状态（否则换 MAC 就是免死金牌）。
+func TestInheritRotatedWhenAutoManageOff(t *testing.T) {
+	a := newTestApp(t)
+	a.demo = false
+	a.cfg.Enabled = true
+	a.cfg.AutoManage = false
+	now := time.Now()
+	a.state.Devices = map[string]*Device{
+		"AA:BB:CC:00:11:22": {MAC: "AA:BB:CC:00:11:22", IP: "192.168.1.20", Host: "*",
+			Policy: &Policy{Minutes: 30, Level: "k"}, UsedSec: 1800, Blocked: true,
+			QuizPending: true, LastSeen: now},
+		"12:34:56:78:9A:BC": {MAC: "12:34:56:78:9A:BC", IP: "192.168.1.20", Host: "*",
+			LastSeen: now},
+	}
+	a.inheritRotated()
+	nw := a.state.Devices["12:34:56:78:9A:BC"]
+	if nw == nil {
+		t.Fatal("新 MAC 条目丢了")
+	}
+	if !nw.Blocked || !nw.QuizPending {
+		t.Fatalf("同 IP 换 MAC 应继承断网: blocked=%v quiz=%v", nw.Blocked, nw.QuizPending)
+	}
+	if nw.UsedSec != 1800 {
+		t.Fatalf("应继承已用时长: %d", nw.UsedSec)
+	}
+	if !contains(nw.OldMACs, "AA:BB:CC:00:11:22") {
+		t.Fatalf("旧 MAC 应记入 oldMacs: %v", nw.OldMACs)
+	}
+}
+
+// 题库清洗：答案不在选项里、选项太少、重复的题都要丢掉
+func TestNormalizeBank(t *testing.T) {
+	in := []Question{
+		{Type: "count", Level: "k", Prompt: "好题", Options: []string{"1", "2"}, Answer: "2"},
+		{Type: "count", Level: "k", Prompt: "坏题", Options: []string{"1", "2"}, Answer: "9"},
+		{Type: "count", Level: "k", Prompt: "只有一个选项", Options: []string{"1"}, Answer: "1"},
+		{Type: "count", Level: "k", Prompt: "好题", Options: []string{"1", "2"}, Answer: "2"},
+		{Type: "nope", Level: "k", Prompt: "未知题型", Options: []string{"1", "2"}, Answer: "1"},
+	}
+	out := normalizeBank(in)
+	if len(out) != 1 || out[0].Prompt != "好题" {
+		t.Fatalf("清洗结果不对: %+v", out)
+	}
+	if out[0].Label == "" || out[0].Level != "k" {
+		t.Fatalf("标签/难度没补上: %+v", out[0])
+	}
+}
+
+// 无线接口枚举：只认带 phy80211 的 AP 口，mesh/有线口排除
+func TestWifiIfacesFakeRoot(t *testing.T) {
+	root := t.TempDir()
+	mk := func(name string, phy bool, typ string) {
+		if phy {
+			os.MkdirAll(filepath.Join(root, name, "phy80211"), 0o755)
+		} else {
+			os.MkdirAll(filepath.Join(root, name), 0o755)
+		}
+		os.WriteFile(filepath.Join(root, name, "type"), []byte(typ+"\n"), 0o644)
+	}
+	mk("phy0-ap0", true, "1")
+	mk("phy0-mesh0", true, "1")
+	mk("br-lan", false, "1")
+	t.Setenv("QUIZGATE_WIFI_SYSFS", root)
+	got := wifiIfaces()
+	if len(got) != 1 || got[0] != "phy0-ap0" {
+		t.Fatalf("接口枚举不对: %v", got)
+	}
+}
+
+// 关联表解析：iw 优先，iwinfo 兜底；解析不出返回 ok=false
+func TestStationsOf(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) {
+		os.WriteFile(filepath.Join(dir, name), []byte(body), 0o755)
+	}
+	// 只有 iwinfo 的精简固件
+	write("iw", "#!/bin/sh\nexit 1\n")
+	write("iwinfo", "#!/bin/sh\necho 'AA:BB:CC:00:11:22  -55 dBm / -95 dBm (SNR 40)  120 ms ago'\n")
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	m, ok := stationsOf("phy0-ap0")
+	if !ok || !m["AA:BB:CC:00:11:22"] {
+		t.Fatalf("iwinfo 兜底失败: ok=%v m=%v", ok, m)
+	}
+	write("iw", "#!/bin/sh\necho 'Station f6:a1:84:10:07:ab (on phy0-ap0)'\necho '	inactive time:	100 ms'\n")
+	m, ok = stationsOf("phy0-ap0")
+	if !ok || !m["F6:A1:84:10:07:AB"] {
+		t.Fatalf("iw 解析失败: ok=%v m=%v", ok, m)
+	}
+}
+
+// 没连着 Wi-Fi 的设备：隐藏（connected=false），状态显示未连接
+func TestViewHidesWiFiDisconnected(t *testing.T) {
+	a := &App{
+		state:     State{Devices: map[string]*Device{}},
+		wifiAssoc: map[string]bool{"F6:A1:84:10:07:AB": true},
+		wifiKnown: true,
+	}
+	on := &Device{MAC: "F6:A1:84:10:07:AB", LastSeen: time.Now()}
+	off := &Device{MAC: "AA:BB:CC:00:11:22", LastSeen: time.Now()}
+	a.state.Devices[on.MAC], a.state.Devices[off.MAC] = on, off
+	if v := a.view(on); !v.Connected || !v.Wifi {
+		t.Fatalf("连着 Wi-Fi 却被隐藏: %+v", v)
+	}
+	if v := a.view(off); v.Connected || v.StatusText != "未连接" {
+		t.Fatalf("没连 Wi-Fi 没隐藏: %+v", v)
+	}
+	// 换了 MAC：旧 MAC 连着也算连着
+	rot := &Device{MAC: "11:22:33:44:55:66", OldMACs: []string{"F6:A1:84:10:07:AB"}}
+	if v := a.view(rot); !v.Connected {
+		t.Fatalf("旧 MAC 关联未继承: %+v", v)
+	}
+}

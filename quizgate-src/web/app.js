@@ -155,10 +155,16 @@ async function repairNft() {
   } catch (e) { toast(e.message); }
 }
 
+// 只显示此刻连着 Wi-Fi 的设备；离线的直接不出现（后端探测不到无线时退回按在线判断）
+function visibleDevices() {
+  return state.devices.filter(d => d.connected !== false && (d.wifi || !state.wifiKnown));
+}
+
 function renderStats() {
-  const managed = state.devices.filter(d => d.status !== "free");
-  const active = state.devices.filter(d => d.status === "running" && d.online);
-  const locked = state.devices.filter(d => d.blocked);
+  const shown = visibleDevices();
+  const managed = state.devices.filter(d => d.managed);
+  const active = shown.filter(d => d.status === "running" && d.online);
+  const locked = shown.filter(d => d.blocked);
   const passed = state.devices.reduce((a, d) => a + (d.correct || 0), 0);
   $("#stat-managed").textContent = managed.length;
   $("#stat-active").textContent = active.length;
@@ -185,16 +191,24 @@ function ringSVG(pct, locked) {
 
 function renderDevices() {
   const grid = $("#device-grid");
+  const shown = visibleDevices();
   if (!state.devices.length) {
     grid.innerHTML = `<div class="tip-card"><div class="tip-emoji">🔌</div><div><strong>还没有发现设备</strong><p>请确认路由器 DHCP 租约可读，或稍等十几秒，连上 Wi-Fi 的手机/平板会自动出现在这里。</p></div></div>`;
     return;
   }
-  const list = [...state.devices].sort((a, b) =>
+  if (!shown.length) {
+    const managedHidden = state.devices.filter(d => d.managed).length;
+    grid.innerHTML = `<div class="tip-card"><div class="tip-emoji">📴</div><div><strong>现在没有设备连着 Wi-Fi</strong><p>手机/平板连上 Wi-Fi 后会自动出现在这里${managedHidden ? `；已设置规则的 ${managedHidden} 台设备离线时也保持隐藏，回来照旧计时` : ""}。</p></div></div>`;
+    return;
+  }
+  const hidden = state.devices.length - shown.length;
+  // 管控中的设备置顶，其次等待答题，其余按已用时长排
+  const list = [...shown].sort((a, b) =>
+    (b.managed ? 1 : 0) - (a.managed ? 1 : 0) ||
     (b.blocked ? 1 : 0) - (a.blocked ? 1 : 0) ||
-    (b.online ? 1 : 0) - (a.online ? 1 : 0) ||
     b.usedSec - a.usedSec);
   grid.innerHTML = list.map(d => {
-    const managed = d.status !== "free";
+    const managed = !!d.managed;
     const pct = d.budgetSec ? d.usedSec / d.budgetSec : 0;
     const locked = d.blocked;
     const remainMin = Math.ceil(d.remainingSec / 60);
@@ -240,7 +254,9 @@ function renderDevices() {
         ${managed ? `<button class="btn danger" data-act="reset" data-mac="${d.mac}">取消管控</button>` : ""}
       </div>
     </article>`;
-  }).join("");
+  }).join("") + (hidden > 0
+    ? `<div class="devices-hidden">另外 ${hidden} 台设备没有连着 Wi-Fi，已隐藏 · 连上后自动出现</div>`
+    : "");
 
   $$("[data-act]", grid).forEach(btn => btn.addEventListener("click", async () => {
     const mac = btn.dataset.mac, act = btn.dataset.act;
