@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.2"
+var appVersion = "1.5.3"
 
 const nftTable = "quizgate"
 
@@ -970,9 +970,18 @@ func (a *App) loadConfig() {
 		a.cfg.PortalPort = 8080
 	}
 	if a.cfg.Schema < 1 {
-		a.cfg.AutoManage = true
 		a.cfg.NewDeviceGraceMin = 5
 		a.cfg.Schema = 1
+	}
+	// v2：新设备默认不管控（家长加进来的设备才计时）。
+	// 只有「同一台设备换了 MAC」才继续继承，不算新设备。
+	if a.cfg.Schema < 2 {
+		a.cfg.AutoManage = false
+		a.cfg.Schema = 2
+	}
+	if a.cfg.Schema < 3 {
+		a.cfg.NewDeviceGraceMin = 5
+		a.cfg.Schema = 3
 	}
 	if a.cfg.NewDeviceGraceMin < 0 || a.cfg.NewDeviceGraceMin > 120 {
 		a.cfg.NewDeviceGraceMin = 5
@@ -1356,7 +1365,14 @@ func (a *App) absorbDevice(keep, o *Device) {
 func (a *App) inheritRotated() {
 	now := time.Now()
 	for _, d := range a.state.Devices {
-		if d.Ignored || !d.Probation || d.Passed > 0 || d.UsedSec > 60 {
+		if d.Ignored || d.Passed > 0 {
+			continue
+		}
+		// 候选：试用期内的自动纳管设备，或者根本没纳管的新 MAC。
+		// 后者是 autoManage 关闭时的主要逃逸口：孩子换随机 MAC 就成了「新设备」。
+		managedTrial := d.Probation && d.UsedSec <= 60
+		unmanaged := d.Policy == nil && !d.Blocked && d.UsedSec == 0
+		if !managedTrial && !unmanaged {
 			continue
 		}
 		if now.Sub(d.LastSeen) > 10*time.Minute {
@@ -1368,15 +1384,22 @@ func (a *App) inheritRotated() {
 			if o == d || o.Ignored || strings.EqualFold(o.MAC, d.MAC) {
 				continue
 			}
-			if now.Sub(o.LastSeen) > 20*time.Minute || a.deviceOnline(o) {
+			if now.Sub(o.LastSeen) > 20*time.Minute {
 				continue
+			}
+			if unmanaged && !o.Blocked && !o.QuizPending {
+				continue // 只认「正在被断网/正在答题」的那台，别把同名的另一台新设备误吞
 			}
 			sameIP := d.IP != "" && d.IP == o.IP
-			// 主机名相同，或者同一个 IP 上换了一台随机 MAC 的设备，都当同一台机器
-			if !sameHost(o.Host, d.Host) && !(sameIP && isRandomMAC(o.MAC) && isRandomMAC(d.MAC)) {
+			randPair := isRandomMAC(o.MAC) && isRandomMAC(d.MAC)
+			// 同一台设备换了 MAC：主机名相同；或同一个 IP 上原先那台正在被断网。
+			// 后者不能要求「旧设备已离线」——被断网的设备本来就不产生流量，等不到离线。
+			sameH := sameHost(o.Host, d.Host) && strings.TrimSpace(d.Host) != "*"
+			if !sameH && !(sameIP && randPair) {
 				continue
 			}
-			if !o.Blocked && !o.QuizPending && !sameIP {
+			// 试用期内的设备仍按「旧设备已离线」判断，避免与合并逻辑打架
+			if !unmanaged && a.deviceOnline(o) {
 				continue
 			}
 			if best != nil {

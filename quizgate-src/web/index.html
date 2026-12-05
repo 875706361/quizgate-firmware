@@ -209,10 +209,10 @@
         <div class="field">
           <div>
             <label>自动纳管新设备</label>
-            <p class="muted small">手机开着「私有 Wi-Fi 地址」时，换一个 MAC 就等于一台新设备。开启后新设备自动纳入管控；同一台设备换 MAC 会沿用原来的计时和断网状态。</p>
+            <p class="muted small">默认关闭：刚连上来的新设备不管控，只有你在设备里加了规则的才计时。<b>同一台设备换 MAC 不算新设备</b>——会自动继承原来的计时和断网状态，始终管得住。开启后连新设备也直接纳入管控并先给试用时长。</p>
           </div>
           <label class="switch">
-            <input type="checkbox" id="set-automanage" checked>
+            <input type="checkbox" id="set-automanage">
             <span></span>
           </label>
         </div>
@@ -256,7 +256,7 @@
 
       <div class="settings-card">
         <h2>在 OpenWrt 上安装</h2>
-        <pre class="code">opkg install quizgate_1.5.1_mipsel_24kc.ipk   # 依赖会自动装
+        <pre class="code">opkg install quizgate_1.5.3_mipsel_24kc.ipk   # 依赖会自动装
 uci set quizgate.main.enabled='1'
 /etc/init.d/quizgate enable &amp;&amp; /etc/init.d/quizgate start
 # 家长页面： http://192.168.1.1:8080/</pre>
