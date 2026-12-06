@@ -800,7 +800,7 @@ func TestJobAndLifeTypes(t *testing.T) {
 					t.Fatalf("%s/%s Level 应为 %s，实际 %s", level, typ, level, q.Level)
 				}
 				if typ == "job" {
-					want := "/img/job_" + jobKeys[q.Answer] + ".svg"
+					want := "/img/job_" + jobKeys[q.Answer] + ".jpg"
 					if q.Visual != want {
 						t.Fatalf("job 题「%s」配图应为 %s，实际 %q", q.Answer, want, q.Visual)
 					}
