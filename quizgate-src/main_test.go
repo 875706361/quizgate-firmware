@@ -799,6 +799,15 @@ func TestJobAndLifeTypes(t *testing.T) {
 				if q.Level != level {
 					t.Fatalf("%s/%s Level 应为 %s，实际 %s", level, typ, level, q.Level)
 				}
+				if typ == "job" {
+					want := "/img/job_" + jobKeys[q.Answer] + ".svg"
+					if q.Visual != want {
+						t.Fatalf("job 题「%s」配图应为 %s，实际 %q", q.Answer, want, q.Visual)
+					}
+					if _, err := webFiles.ReadFile("web" + want); err != nil {
+						t.Fatalf("配图文件缺失 %s: %v", want, err)
+					}
+				}
 				seen[q.Answer] = true
 			}
 			if len(seen) < 3 {

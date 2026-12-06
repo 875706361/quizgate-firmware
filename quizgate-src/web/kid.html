@@ -52,6 +52,8 @@
   .visual{font-size:34px;line-height:1.35;letter-spacing:2px;text-align:center;white-space:pre-line;margin:2px 0 14px;word-break:break-word;min-height:0}
   .visual:empty{display:none}
   .visual.big{font-size:76px;line-height:1.15;margin:6px 0 16px}
+  .visual img.vimg{width:132px;height:auto;display:block;margin:0 auto;max-width:70%}
+  .visual.big img.vimg{width:160px}
   .prompt{font-size:21px;font-weight:700;line-height:1.45;margin:0 0 18px;letter-spacing:-.2px}
 
   .opts{display:grid;gap:11px}
@@ -101,7 +103,7 @@
   @keyframes spin{to{transform:rotate(360deg)}}
 
   .preview-tag{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.78);color:#fff;font-size:11px;padding:6px 12px;border-radius:999px;z-index:9}
-  @media (max-height:700px){ .card{padding:20px 18px} .visual{font-size:26px} .visual.big{font-size:56px} .opt{min-height:66px} }
+  @media (max-height:700px){ .card{padding:20px 18px} .visual{font-size:26px} .visual.big{font-size:56px} .visual img.vimg{width:104px} .visual.big img.vimg{width:118px} .opt{min-height:66px} }
 </style>
 </head>
 <body>
