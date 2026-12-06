@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.7"
+var appVersion = "1.5.5"
 
 const nftTable = "quizgate"
 
@@ -194,6 +194,8 @@ var typeMeta = map[string]qType{
 	"compare": {"比多少", "k", "⚖️"},
 	"shape":   {"认图形", "k", "🔺"},
 	"pattern": {"找规律", "k", "🔁"},
+	"job":     {"职业分辨", "k", "👩‍⚕️"},
+	"life":    {"生活辨别", "k", "🏠"},
 	"add20":   {"20以内加减", "p", "➕"},
 	"mul":     {"乘法口诀", "p", "✖️"},
 	"div":     {"表内除法", "p", "➗"},
@@ -205,8 +207,8 @@ var typeMeta = map[string]qType{
 var levelNames = map[string]string{"k": "幼儿园", "p": "小学"}
 
 var levelTypes = map[string][]string{
-	"k": {"count", "add", "sub", "compare", "shape", "pattern"},
-	"p": {"add20", "mul", "div", "cmp2", "word", "seq"},
+	"k": {"count", "add", "sub", "compare", "shape", "pattern", "job", "life"},
+	"p": {"add20", "mul", "div", "cmp2", "word", "seq", "job", "life"},
 }
 
 func typeLabel(typ string) string {
@@ -270,13 +272,72 @@ func numOptions(answer int, pool []int) []string {
 }
 
 func mkQuestion(typ, prompt, visual string, options []string, answer, hint string) Question {
+	return mkQuestionAt(typeLevel(typ), typ, prompt, visual, options, answer, hint)
+}
+
+func mkQuestionAt(level, typ, prompt, visual string, options []string, answer, hint string) Question {
 	return Question{
-		ID: newID(), Type: typ, Level: typeLevel(typ), Label: typeLabel(typ),
+		ID: newID(), Type: typ, Level: level, Label: typeLabel(typ),
 		Prompt: prompt, Visual: visual, Options: options, Answer: answer, Hint: hint,
 	}
 }
 
-func genQuestion(typ string) Question {
+// 职业分辨：一句「他是谁」的线索 + 四个职业选项
+type jobCard struct{ icon, name, clue, hint string }
+
+var jobCards = []jobCard{
+	{"👩‍⚕️", "医生", "生病了要去医院找他看病", "医生穿白大褂，用听诊器"},
+	{"👮", "警察", "抓坏人、指挥交通，遇到危险就打 110", "警察穿制服、戴警帽"},
+	{"👨‍🍳", "厨师", "在饭店里掌勺做饭", "厨师戴高高的白帽子"},
+	{"👩‍🏫", "老师", "在学校里教小朋友读书写字", "老师站在讲台上上课"},
+	{"👨‍🚒", "消防员", "着火了开着消防车来灭火", "消防员穿橙色消防服"},
+	{"👨‍🌾", "农民", "在田里种水稻、收麦子", "农民在田地里干活"},
+	{"🚌", "司机", "开公交车送大家上班上学", "司机坐在方向盘后面"},
+	{"📮", "邮递员", "把信和包裹送到家门口", "邮递员骑绿色邮政车"},
+	{"✂️", "理发师", "给大家把长头发剪短", "理发师拿剪刀和梳子"},
+	{"👷", "建筑工人", "盖房子、修马路", "建筑工人戴安全帽"},
+	{"🧑‍🚀", "宇航员", "坐火箭飞到太空去", "宇航员穿白色航天服"},
+	{"👨‍🔧", "修理工", "水管坏了、电器不转了他来修", "修理工带工具箱"},
+}
+
+// 生活辨别：日常该怎么做 / 哪个对
+type lifeCard struct {
+	prompt string
+	answer string
+	wrong  []string
+	hint   string
+}
+
+var lifeCards = []lifeCard{
+	{"过马路时红灯亮了，应该怎么做？", "停下来，等绿灯再走",
+		[]string{"快点跑过去", "边走边看手机", "跟在别人后面闯过去"}, "红灯停、绿灯行"},
+	{"饭前应该先做什么？", "把手洗干净",
+		[]string{"先看电视", "先吃零食", "先睡一觉"}, "手上有很多看不见的细菌"},
+	{"下雨出门要带什么？", "雨伞",
+		[]string{"太阳镜", "扇子", "泳圈"}, "下雨要挡雨"},
+	{"下面哪个是水果？", "🍎 苹果",
+		[]string{"🥕 胡萝卜", "🥔 土豆", "🧄 大蒜"}, "水果洗干净可以直接吃"},
+	{"插座和电器能不能用手摸？", "不能摸，会触电",
+		[]string{"可以随便摸", "湿手摸更凉快", "摸一摸没关系"}, "电很危险，要请大人来"},
+	{"陌生人给你糖，还让你跟他走，怎么办？", "不吃也不要走，去找爸爸妈妈",
+		[]string{"拿着糖跟他走", "自己一个人跑远", "跟他上车再说"}, "陌生人给的东西不能要"},
+	{"晚上睡觉前要做什么？", "刷牙洗脸",
+		[]string{"再吃一块糖", "一直看动画片", "把玩具扔地上"}, "睡前刷牙不容易蛀牙"},
+	{"着火了火很大，应该怎么办？", "赶快离开，并让大人打 119",
+		[]string{"躲在床底下", "自己端水去救", "坐电梯下楼"}, "火灾要先逃生，再报警"},
+	{"剪指甲要用什么？", "指甲刀",
+		[]string{"剪刀乱剪", "牙齿咬", "菜刀"}, "指甲刀才不会剪到手"},
+	{"冬天出门应该穿什么？", "棉衣和外套",
+		[]string{"短袖短裤", "泳衣", "凉鞋"}, "冬天冷，要穿厚一点"},
+	{"垃圾应该扔到哪里？", "垃圾桶",
+		[]string{"地上", "窗外", "沙发缝里"}, "垃圾要分类扔进垃圾桶"},
+	{"吃饭时把汤洒在桌上，怎么办？", "用纸巾擦干净",
+		[]string{"当作没看见", "用手抹到地上", "换个位子坐"}, "自己弄脏的自己收拾"},
+}
+
+func genQuestion(typ string) Question { return genQuestionAt(typeLevel(typ), typ) }
+
+func genQuestionAt(level, typ string) Question {
 	e := emojis[rand.Intn(len(emojis))]
 	switch typ {
 	// ---------------- 幼儿园
@@ -330,6 +391,25 @@ func genQuestion(typ string) Question {
 		sb.WriteString(p[0] + "❓")
 		return mkQuestion(typ, "找规律，问号后面应该是什么？", sb.String(),
 			shuffleStrings([]string{p[0], p[1]}), p[1], "看看前面是不是一直两个两个重复出现")
+
+	case "job":
+		card := jobCards[rand.Intn(len(jobCards))]
+		opts := []string{card.name}
+		used := map[string]bool{card.name: true}
+		for len(opts) < 4 {
+			o := jobCards[rand.Intn(len(jobCards))].name
+			if used[o] {
+				continue
+			}
+			used[o] = true
+			opts = append(opts, o)
+		}
+		return mkQuestionAt(level, typ, "「"+card.clue+"」，他是谁？", "",
+			shuffleStrings(opts), card.name, card.hint)
+	case "life":
+		card := lifeCards[rand.Intn(len(lifeCards))]
+		opts := append([]string{card.answer}, card.wrong...)
+		return mkQuestionAt(level, typ, card.prompt, "", shuffleStrings(opts), card.answer, card.hint)
 
 	// ---------------- 小学
 	case "add20":
@@ -446,7 +526,7 @@ func genBank(level string, types []string, n int) []Question {
 	}
 	out := make([]Question, 0, n)
 	for i := 0; i < n; i++ {
-		out = append(out, genQuestion(clean[i%len(clean)]))
+		out = append(out, genQuestionAt(level, clean[i%len(clean)]))
 	}
 	return out
 }
@@ -1007,6 +1087,21 @@ func (a *App) loadConfig() {
 			a.cfg.BankURL = defaultBankURL
 		}
 		a.cfg.Schema = 4
+	}
+	// v5：新增「职业分辨」「生活辨别」。老配置里勾过题型的，自动补上这两个，
+	// 否则家长不手动重选就永远看不到新题。
+	if a.cfg.Schema < 5 {
+		for lvl, extra := range map[string][]string{"k": {"job", "life"}, "p": {"job", "life"}} {
+			if saved, ok := a.cfg.Types[lvl]; ok && len(saved) > 0 {
+				for _, t := range extra {
+					if !contains(saved, t) {
+						saved = append(saved, t)
+					}
+				}
+				a.cfg.Types[lvl] = saved
+			}
+		}
+		a.cfg.Schema = 5
 	}
 	if a.cfg.NewDeviceGraceMin < 0 || a.cfg.NewDeviceGraceMin > 120 {
 		a.cfg.NewDeviceGraceMin = 5
@@ -2333,7 +2428,7 @@ const bankMaxBytes = 4 << 20 // 题库文件上限 4MB，防止拉个视频回�
 
 // configSchema 当前配置版本；家长保存设置时必须原样带回，
 // 否则下次启动会重新跑迁移把 autoManage 之类的改动冲掉。
-const configSchema = 4
+const configSchema = 5
 
 // 默认在线题库：放在用户自己的更新通道上，拉不到就用内置生成题，不影响管控
 const defaultBankURL = "https://888888666.xyz/upd/quizgate/bank.json"

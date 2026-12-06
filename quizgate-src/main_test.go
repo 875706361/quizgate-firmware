@@ -47,7 +47,7 @@ func TestQuestionBank(t *testing.T) {
 	for _, level := range []string{"k", "p"} {
 		for _, typ := range levelTypes[level] {
 			for i := 0; i < 80; i++ {
-				q := genQuestion(typ)
+				q := genQuestionAt(level, typ)
 				if q.Prompt == "" || q.Answer == "" || q.Hint == "" || len(q.Options) < 2 {
 					t.Fatalf("%s 生成的题目不完整: %+v", typ, q)
 				}
@@ -777,5 +777,52 @@ func TestViewHidesWiFiDisconnected(t *testing.T) {
 	rot := &Device{MAC: "11:22:33:44:55:66", OldMACs: []string{"F6:A1:84:10:07:AB"}}
 	if v := a.view(rot); !v.Connected {
 		t.Fatalf("旧 MAC 关联未继承: %+v", v)
+	}
+}
+
+// 新题型：职业分辨 / 生活辨别，两个难度都要能出题、答案在选项里
+func TestJobAndLifeTypes(t *testing.T) {
+	for _, level := range []string{"k", "p"} {
+		for _, typ := range []string{"job", "life"} {
+			seen := map[string]bool{}
+			for i := 0; i < 60; i++ {
+				q := genQuestionAt(level, typ)
+				if q.Prompt == "" || q.Answer == "" || q.Hint == "" {
+					t.Fatalf("%s/%s 题目不完整: %+v", level, typ, q)
+				}
+				if len(q.Options) != 4 {
+					t.Fatalf("%s/%s 应该是 4 个选项，实际 %d", level, typ, len(q.Options))
+				}
+				if !contains(q.Options, q.Answer) {
+					t.Fatalf("%s/%s 答案 %q 不在选项 %v", level, typ, q.Answer, q.Options)
+				}
+				if q.Level != level {
+					t.Fatalf("%s/%s Level 应为 %s，实际 %s", level, typ, level, q.Level)
+				}
+				seen[q.Answer] = true
+			}
+			if len(seen) < 3 {
+				t.Fatalf("%s/%s 出题重复率太高，只出现 %d 种答案", level, typ, len(seen))
+			}
+		}
+	}
+}
+
+// 老配置升级后应自动补上两个新题型
+func TestSchemaMigrationAddsNewTypes(t *testing.T) {
+	a := newTestApp(t)
+	dir := t.TempDir()
+	a.dataDir = dir
+	a.cfg = Config{Enabled: true, Schema: 4, Types: map[string][]string{"k": {"count", "add"}, "p": {"mul"}}}
+	a.saveConfig()
+	b := &App{dataDir: dir, state: State{Devices: map[string]*Device{}}, demo: true, dryRun: true}
+	b.loadConfig()
+	for lvl, want := range map[string]string{"k": "job", "p": "life"} {
+		if !contains(b.cfg.Types[lvl], want) {
+			t.Fatalf("%s 的题型没有补上 %s: %v", lvl, want, b.cfg.Types[lvl])
+		}
+	}
+	if b.cfg.Schema != 5 {
+		t.Fatalf("schema 应升到 5，实际 %d", b.cfg.Schema)
 	}
 }

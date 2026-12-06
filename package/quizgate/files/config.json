@@ -6,7 +6,25 @@
   "portalPort": 8080,
   "level": "k",
   "types": {
-    "k": ["count", "add", "sub", "compare", "shape", "pattern"],
-    "p": ["add20", "mul", "div", "cmp2", "word", "seq"]
+    "k": [
+      "count",
+      "add",
+      "sub",
+      "compare",
+      "shape",
+      "pattern",
+      "job",
+      "life"
+    ],
+    "p": [
+      "add20",
+      "mul",
+      "div",
+      "cmp2",
+      "word",
+      "seq",
+      "job",
+      "life"
+    ]
   }
 }
