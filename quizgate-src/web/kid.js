@@ -84,7 +84,7 @@ function drawQuestion() {
     <p class="sub">答对全部 <b>${total}</b> 道题，就能再玩 <b>${quiz.minutes}</b> 分钟。</p>
     <div class="dots">${dots}</div>
     <div class="qtag">第 ${idx + 1} / ${total} 题 · ${esc(q.label || "")}</div>
-    ${q.visual ? `<div class="visual">${esc(q.visual)}</div>` : ""}
+    ${q.visual ? `<div class="visual${q.type === "job" ? " big" : ""}">${esc(q.visual)}</div>` : ""}
     <p class="prompt">${esc(q.prompt)}</p>
     <div class="opts cols-${q.options.length === 4 ? 2 : q.options.length === 3 ? 3 : 2}" id="opts">
       ${q.options.map(o => `<button class="opt" data-v="${esc(o)}">${esc(o)}</button>`).join("")}
