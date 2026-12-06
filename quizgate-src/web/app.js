@@ -290,6 +290,65 @@ async function act_(mac, action, body) {
 }
 
 /* ---------------- 日志 ---------------- */
+// 家长端是 http://192.168.10.1:8080，不是安全上下文，navigator.clipboard 用不了，
+// 必须走 execCommand 的兜底（且要在点击手势里同步执行，否则浏览器不给权限）。
+function legacyCopy(text, container) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.setAttribute("readonly", "");
+  ta.style.cssText = "position:fixed;top:0;left:0;width:1px;height:1px;padding:0;border:0;opacity:0;";
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  ta.setSelectionRange(0, text.length); // iOS 要显式给范围
+  let ok = false;
+  try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+  document.body.removeChild(ta);
+  if (!ok && container) {
+    // 复制被浏览器拒绝：把日志整段选中，用户长按系统菜单还能复制
+    const sel = window.getSelection();
+    if (sel) {
+      const range = document.createRange();
+      range.selectNodeContents(container);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    }
+  }
+  return ok;
+}
+
+function copyText(text, container) {
+  if (navigator.clipboard && window.isSecureContext) {
+    return navigator.clipboard.writeText(text).then(() => true, () => legacyCopy(text, container));
+  }
+  return Promise.resolve(legacyCopy(text, container));
+}
+
+async function copyLogs(btn, text, container) {
+  if (!text) { toast("还没有日志可复制"); return; }
+  const ok = await copyText(text, container);
+  if (!ok) { toast("浏览器不让自动复制，已选中日志，长按可复制"); return; }
+  const label = btn.textContent;
+  btn.textContent = "已复制";
+  btn.disabled = true;
+  setTimeout(() => { btn.textContent = label; btn.disabled = false; }, 1200);
+}
+
+function recordLogText() {
+  return state.logs.map(l => {
+    const d = new Date(l.at);
+    const t = `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+    return `${t} ${l.text}`;
+  }).join("\n");
+}
+
+function runtimeLogText() {
+  return [...state.rtLogs].reverse().map(l => {
+    const hh = new Date(l.time).toTimeString().slice(0, 8);
+    return `${hh} ${RT_LEVEL[l.level] || l.level} ${l.msg}`;
+  }).join("\n");
+}
+
 function renderLogs() {
   const list = $("#log-list");
   if (!state.logs.length) {
@@ -658,6 +717,9 @@ function bind() {
     loadRuntime();
   }));
   $("#rt-refresh").addEventListener("click", loadRuntime);
+  $("#rt-copy").addEventListener("click", () => copyLogs($("#rt-copy"), runtimeLogText(), $("#rt-list")));
+  const logCopy = $("#log-copy");
+  if (logCopy) logCopy.addEventListener("click", () => copyLogs(logCopy, recordLogText(), $("#log-list")));
   $("#rt-auto").addEventListener("change", startRtTimer);
   $("#rt-download").addEventListener("click", () => {
     const txt = state.rtLogs.map(l => `${l.time} [${l.level}] ${l.msg}`).join("\n");

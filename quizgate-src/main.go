@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.5"
+var appVersion = "1.5.7"
 
 const nftTable = "quizgate"
 
@@ -1232,12 +1232,7 @@ func (a *App) tick() {
 			continue
 		}
 		bytes := counters[d.MAC]
-		delta := uint64(0)
-		if bytes >= d.LastBytes {
-			delta = bytes - d.LastBytes
-		}
-		d.LastBytes = bytes
-		active := delta >= 1500
+		active := a.addUsageTick(d, bytes)
 		if a.demo && !a.static {
 			active = true
 		}
@@ -1260,6 +1255,17 @@ func (a *App) tick() {
 		}
 	}
 	_ = a.save()
+}
+
+// addUsageTick 用本轮计数增量判断这 3 秒算不算「在用」。
+// 单独拆出来是为了能被测试直接喂字节数，不依赖 nft。
+func (a *App) addUsageTick(d *Device, bytes uint64) bool {
+	delta := uint64(0)
+	if bytes >= d.LastBytes {
+		delta = bytes - d.LastBytes
+	}
+	d.LastBytes = bytes
+	return delta >= 1500
 }
 
 func (a *App) name(d *Device) string {
@@ -1351,6 +1357,10 @@ func quizQuestions(d *Device) []Question {
 
 // mergeByHost 处理手机重连后 MAC 变化（私有 Wi-Fi 地址）导致的重复设备
 func (a *App) mergeByHost() {
+	a.mergeByHostCounters(a.readCounters())
+}
+
+func (a *App) mergeByHostCounters(counters map[string]uint64) {
 	leaseMACs := map[string]bool{}
 	if b, err := os.ReadFile("/tmp/dhcp.leases"); err == nil {
 		for _, line := range strings.Split(string(b), "\n") {
@@ -1389,10 +1399,10 @@ func (a *App) mergeByHost() {
 		for _, o := range list[1:] {
 			a.absorbDevice(keep, o)
 		}
-		if c := a.readCounters(); c != nil {
-			if v, ok := c[keep.MAC]; ok {
-				keep.LastBytes = v
-			}
+		// 计数器基线只在「回退」时对齐（nft 表重建、计数归零）。
+		// 每轮无条件对齐会把这一轮的真实增量吞掉，表现为「用了半小时只算几分钟」。
+		if v, ok := counters[keep.MAC]; ok && v < keep.LastBytes {
+			keep.LastBytes = v
 		}
 	}
 	a.inheritRotated()
@@ -1464,6 +1474,12 @@ func graceBucket(d *Device) string {
 // 断网时历史 MAC 一起封，防止换回旧 MAC 继续上网。
 func (a *App) absorbDevice(keep, o *Device) {
 	if keep == nil || o == nil || keep == o {
+		return
+	}
+	// 已经并过、且没有新状态要搬：直接返回。
+	// 否则 refreshDevices 每 3 秒都会把邻居表/租约里的旧 MAC 再并一次，
+	// 日志刷屏、每轮多 fork 一次 nft，还会把计时基线打乱。
+	if o.Ignored && strings.EqualFold(o.MergedInto, keep.MAC) && o.Policy == nil && !o.Blocked {
 		return
 	}
 	if o.Policy != nil {

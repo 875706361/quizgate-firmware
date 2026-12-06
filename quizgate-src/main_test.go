@@ -539,6 +539,68 @@ func TestDuplicateDeviceMerge(t *testing.T) {
 	}
 }
 
+// 回归：同一台设备换 MAC 后，mergeByHost 每轮都跑。旧实现每轮把
+// keep.LastBytes 对齐到当前计数，等于把这一轮的增量吃掉，tick 里
+// delta 永远是 0 —— 表现就是「用了半小时，已用时长只涨几分钟」。
+func TestMergeKeepsCounterBaseline(t *testing.T) {
+	a := newTestApp(t)
+	a.demo = false
+	keep := &Device{
+		MAC: "AA:BB:CC:DD:EE:22", IP: "192.168.1.61", Host: "小明的手机",
+		LastSeen: time.Now(), LastBytes: 1000, UsedSec: 300,
+		Policy: &Policy{Minutes: 30, Level: "k", Random: true, RandCount: 5},
+	}
+	old := &Device{
+		MAC: "AA:BB:CC:DD:EE:11", IP: "192.168.1.60", Host: "小明的手机",
+		LastSeen: time.Now().Add(-5 * time.Minute), Ignored: true, MergedInto: keep.MAC,
+	}
+	a.state.Devices[keep.MAC] = keep
+	a.state.Devices[old.MAC] = old
+
+	a.mergeByHostCounters(map[string]uint64{keep.MAC: 5000})
+
+	if keep.LastBytes != 1000 {
+		t.Fatalf("合并不该改写计数基线，LastBytes=%d", keep.LastBytes)
+	}
+	if !a.addUsageTick(keep, 5000) {
+		t.Fatal("4KB 增量应算作在用")
+	}
+	if keep.LastBytes != 5000 {
+		t.Fatalf("tick 后基线应推进到 5000，实际 %d", keep.LastBytes)
+	}
+	if keep.UsedSec != 300 || keep.Policy == nil {
+		t.Fatalf("合并不该动计时/规则: %+v", keep)
+	}
+}
+
+// 回归：旧 MAC 一直留在邻居表/租约里，合并必须幂等，不能再刷日志、再调 nft。
+func TestMergedEntryMergeIsIdempotent(t *testing.T) {
+	a := newTestApp(t)
+	keep := &Device{
+		MAC: "AA:BB:CC:DD:EE:22", IP: "192.168.1.61", Host: "小明的手机",
+		LastSeen: time.Now(), UsedSec: 120,
+		Policy: &Policy{Minutes: 20, Level: "k", Random: true, RandCount: 5},
+	}
+	old := &Device{
+		MAC: "AA:BB:CC:DD:EE:11", IP: "192.168.1.60", Host: "小明的手机",
+		LastSeen: time.Now().Add(-5 * time.Minute), Ignored: true, MergedInto: keep.MAC,
+	}
+	a.state.Devices[keep.MAC] = keep
+	a.state.Devices[old.MAC] = old
+
+	a.mergeByHostCounters(map[string]uint64{})
+	before := len(a.state.Logs)
+	for i := 0; i < 3; i++ {
+		a.mergeByHostCounters(map[string]uint64{})
+	}
+	if len(a.state.Logs) != before {
+		t.Fatalf("重复合并不该产生日志，多了 %d 条", len(a.state.Logs)-before)
+	}
+	if old.MergedInto != keep.MAC || !old.Ignored || keep.UsedSec != 120 {
+		t.Fatalf("重复合并改坏了状态: old=%+v keep=%+v", old, keep)
+	}
+}
+
 func TestRuntimeLogAPI(t *testing.T) {
 	a := newTestApp(t)
 	a.logf("info", "测试日志 %d", 42)

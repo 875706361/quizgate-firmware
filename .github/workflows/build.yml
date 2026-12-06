@@ -4,6 +4,18 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
+    # 只在真正影响固件的东西变化时才全量编译；改 README/文档不再烧 1.5 小时
+    paths:
+      - 'package/**'
+      - 'scripts/**'
+      - 'patches/**'
+      - 'quizgate-src/**'
+      - '.github/workflows/build.yml'
+
+# 连推几次只保留最后一次，旧任务立刻取消（取消也按已跑时间计费，能省一点是一点）
+concurrency:
+  group: build-r3g-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -102,7 +114,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: lede/dl
-          key: dl-${{ hashFiles('.github/workflows/build.yml', 'package/**', 'feeds.conf*') }}-${{ github.run_id }}
+          key: dl-${{ hashFiles('.github/workflows/build.yml', 'package/**', 'feeds.conf*') }}
           restore-keys: |
             dl-
 
@@ -115,7 +127,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: lede/.ccache
-          key: ccache-${{ hashFiles('.github/workflows/build.yml', 'patches/**') }}-${{ github.run_id }}
+          key: ccache-${{ hashFiles('.github/workflows/build.yml', 'patches/**', 'scripts/**') }}
           restore-keys: |
             ccache-
 

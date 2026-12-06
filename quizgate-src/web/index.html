@@ -166,7 +166,10 @@
     <section class="view" id="view-logs" hidden>
       <div class="section-head">
         <h2>最近记录</h2>
-        <span class="muted small">最新 200 条</span>
+        <div class="head-tools">
+          <span class="muted small">最新 200 条</span>
+          <button class="btn ghost small" id="log-copy">复制</button>
+        </div>
       </div>
       <div class="log-list" id="log-list"></div>
     </section>
@@ -186,6 +189,7 @@
         </div>
         <label class="rt-auto"><input type="checkbox" id="rt-auto" checked> 自动刷新</label>
         <button class="btn ghost small" id="rt-refresh">刷新</button>
+        <button class="btn small" id="rt-copy">复制</button>
         <button class="btn ghost small" id="rt-download">下载</button>
       </div>
       <div class="rt-list" id="rt-list"></div>

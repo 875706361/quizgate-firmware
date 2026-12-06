@@ -1,7 +1,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=quizgate
-PKG_VERSION:=1.5.5
+PKG_VERSION:=1.5.7
 PKG_RELEASE:=1
 PKG_LICENSE:=MIT
 PKG_MAINTAINER:=QuizGate
