@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.12"
+var appVersion = "1.5.13"
 
 const nftTable = "quizgate"
 
@@ -2459,6 +2459,9 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/api/quiz/submit", a.handleSubmit)
 	mux.HandleFunc("/api/quiz/check", a.handleCheck)
 	mux.HandleFunc("/portal", a.handlePortal)
+	mux.HandleFunc("/img/", a.handleImg)
+	mux.HandleFunc("/api/img", a.handleImgUpload)
+	mux.HandleFunc("/api/img/list", a.handleImgList)
 	for _, p := range []string{"/generate_204", "/gen_204", "/hotspot-detect.html", "/connecttest.txt", "/ncsi.txt", "/canonical.html", "/success.txt"} {
 		mux.HandleFunc(p, a.handleProbe)
 	}
@@ -2507,7 +2510,7 @@ func normalizeBank(qs []Question) []Question {
 	seen := map[string]bool{}
 	for _, q := range qs {
 		q.Prompt = truncRunes(strings.TrimSpace(q.Prompt), 120)
-		q.Visual = truncRunes(strings.TrimSpace(q.Visual), 200)
+		q.Visual = truncRunes(strings.TrimSpace(q.Visual), 4000)
 		q.Hint = truncRunes(strings.TrimSpace(q.Hint), 80)
 		if q.Prompt == "" {
 			continue

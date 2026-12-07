@@ -3,6 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"image"
+	"image/jpeg"
+	"image/png"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -833,5 +837,84 @@ func TestSchemaMigrationAddsNewTypes(t *testing.T) {
 	}
 	if b.cfg.Schema != 5 {
 		t.Fatalf("schema 应升到 5，实际 %d", b.cfg.Schema)
+	}
+}
+
+func TestImgOverrideUploadAndReset(t *testing.T) {
+	a := newTestApp(t)
+	h := a.routes()
+
+	// 1) 没有磁盘覆盖时回落到内嵌图
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/img/job_doctor.jpg", nil))
+	if rec.Code != 200 || rec.Body.Len() == 0 {
+		t.Fatalf("内嵌图没取到：code=%d len=%d", rec.Code, rec.Body.Len())
+	}
+	embedded := rec.Body.Bytes()
+
+	// 2) 上传一张 800x600 的 PNG，应被裁成 320x240 的 JPEG
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormFile("file", "photo.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := image.NewRGBA(image.Rect(0, 0, 800, 600))
+	for i := 0; i < 800*600; i++ {
+		src.Pix[i*4] = 200
+		src.Pix[i*4+1] = 40
+		src.Pix[i*4+2] = 40
+		src.Pix[i*4+3] = 255
+	}
+	if err := png.Encode(fw, src); err != nil {
+		t.Fatal(err)
+	}
+	mw.Close()
+	req := httptest.NewRequest("POST", "/api/img?name=job_doctor.jpg", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("上传失败 %d %s", rec.Code, rec.Body.String())
+	}
+
+	onDisk, err := os.ReadFile(filepath.Join(a.dataDir, "img", "job_doctor.jpg"))
+	if err != nil || len(onDisk) == 0 {
+		t.Fatalf("磁盘没写出来：%v", err)
+	}
+	img, err := jpeg.Decode(bytes.NewReader(onDisk))
+	if err != nil {
+		t.Fatalf("不是合法 JPEG：%v", err)
+	}
+	if b := img.Bounds(); b.Dx() != imgWidth || b.Dy() != imgHeight {
+		t.Fatalf("尺寸应为 %dx%d，实际 %dx%d", imgWidth, imgHeight, b.Dx(), b.Dy())
+	}
+
+	// 3) 再取图应拿到磁盘版本，而不是内嵌
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/img/job_doctor.jpg", nil))
+	if bytes.Equal(rec.Body.Bytes(), embedded) {
+		t.Fatal("覆盖后仍返回内嵌图")
+	}
+
+	// 4) 非法文件名要被拒
+	req = httptest.NewRequest("POST", "/api/img?name=../etc/passwd", &buf)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code == 200 {
+		t.Fatal("非法文件名不该通过")
+	}
+
+	// 5) reset 回到内嵌图
+	req = httptest.NewRequest("POST", "/api/img?name=job_doctor.jpg&action=reset", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("reset 失败 %s", rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/img/job_doctor.jpg", nil))
+	if !bytes.Equal(rec.Body.Bytes(), embedded) {
+		t.Fatal("reset 后没有回到内嵌图")
 	}
 }

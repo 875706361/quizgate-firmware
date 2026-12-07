@@ -259,6 +259,12 @@ input{font:inherit}
 .bank-card{background:#fff;border:1px solid var(--line);border-radius:16px;padding:16px;display:flex;flex-direction:column;gap:9px;box-shadow:0 1px 2px rgba(16,24,40,.03)}
 .bank-card .tag{font-size:10.5px;font-weight:700;color:var(--brand)}
 .bank-card .vis{font-size:19px;white-space:pre-line;line-height:1.4;word-break:break-all}
+.bank-card .vis-img{width:100%;max-width:220px;aspect-ratio:4/3;object-fit:cover;border-radius:10px;display:block}
+.img-admin{display:grid;grid-template-columns:repeat(auto-fill,minmax(112px,1fr));gap:10px;padding-top:4px}
+.img-cell{display:flex;flex-direction:column;gap:5px;cursor:pointer;border:1px solid var(--line);border-radius:12px;padding:6px;background:#fff}
+.img-cell img{width:100%;aspect-ratio:4/3;object-fit:cover;border-radius:8px;display:block}
+.img-cell span{font-size:10.5px;color:var(--ink-3);text-align:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.img-cell.busy{opacity:.45}
 .bank-card .q{font-size:13px;color:var(--ink-2)}
 .bank-card .opts{display:flex;flex-wrap:wrap;gap:5px;margin-top:auto}
 .opt{font-size:11.5px;padding:4px 9px;border-radius:7px;background:#f5f6fb;color:var(--ink-2)}

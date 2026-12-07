@@ -3,7 +3,7 @@
 set -e
 cd "$(dirname "$0")"
 
-VERSION=1.5.12
+VERSION=1.5.13
 
 # OpenWrt SDK 包需要一份独立源码目录
 rm -rf src && mkdir -p src && cp main.go go.mod src/ && cp -r web src/

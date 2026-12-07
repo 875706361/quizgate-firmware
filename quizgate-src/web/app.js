@@ -417,10 +417,63 @@ function renderBank() {
   $("#bank-grid").innerHTML = state.pool.map(q => `
     <div class="bank-card">
       <span class="tag">${typeEmoji(q.type)} ${esc(typeLabel(q.type))}</span>
-      ${q.visual ? `<div class="vis">${esc(q.visual)}</div>` : ""}
+      ${visHTML(q.visual)}
       <div class="q">${esc(q.prompt)}</div>
       <div class="opts">${q.options.map(o => `<span class="opt ${o === q.answer ? "right" : ""}">${esc(o)}</span>`).join("")}</div>
     </div>`).join("");
+  renderImgAdmin();
+}
+
+function isImgVis(v) {
+  return !!v && (v.startsWith("/img/") || v.startsWith("data:image/") || /^https?:\/\//.test(v));
+}
+
+function visHTML(v) {
+  if (!v) return "";
+  if (isImgVis(v)) return `<img class="vis-img" src="${esc(v)}" alt="" loading="lazy" onerror="this.style.display='none'">`;
+  return `<div class="vis">${esc(v)}</div>`;
+}
+
+let imgAdminList = null;
+
+async function renderImgAdmin() {
+  const box = $("#img-admin");
+  if (!box) return;
+  if (!imgAdminList) {
+    try {
+      const r = await api("/api/img/list");
+      imgAdminList = r.images || [];
+    } catch (e) { imgAdminList = []; }
+  }
+  const imgs = imgAdminList;
+  if (!box.isConnected) return;
+  if (!imgs.length) { box.innerHTML = `<span class="muted small">当前题库没有配图题</span>`; return; }
+  box.innerHTML = imgs.map(src => `
+    <label class="img-cell" title="点击换图">
+      <img src="${esc(src)}" alt="" loading="lazy">
+      <span>${esc(src.split("/").pop())}</span>
+      <input type="file" accept="image/*" data-src="${esc(src)}" hidden>
+    </label>`).join("");
+  $$("#img-admin input[type=file]").forEach(inp => {
+    inp.addEventListener("change", async () => {
+      const f = inp.files[0];
+      if (!f) return;
+      const name = inp.dataset.src.split("/").pop();
+      const cell = inp.closest(".img-cell");
+      cell.classList.add("busy");
+      try {
+        const fd = new FormData();
+        fd.append("file", f);
+        const r = await fetch(`/api/img?name=${encodeURIComponent(name)}`, { method: "POST", body: fd });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.error || "上传失败");
+        cell.querySelector("img").src = `/img/${encodeURIComponent(name)}?v=${Date.now()}`;
+        toast(`已换图：${name}（${Math.round((data.bytes || 0) / 1024)} KB）`);
+      } catch (e) { toast(e.message); }
+      cell.classList.remove("busy");
+      inp.value = "";
+    });
+  });
 }
 
 function toggleType(t) {
