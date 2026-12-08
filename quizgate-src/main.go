@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.15"
+var appVersion = "1.5.16"
 
 const nftTable = "quizgate"
 
@@ -153,10 +153,14 @@ type Config struct {
 	Types          map[string][]string `json:"types"` // 每个难度上次勾选的题型
 
 	// 防「随机 MAC 逃逸」：手机开着私有 Wi-Fi 地址时每次换 MAC 就是一台"新设备"
-	AutoManage        bool   `json:"autoManage"`        // 新设备自动纳管
-	NewDeviceGraceMin int    `json:"newDeviceGraceMin"` // 新设备先给几分钟试用，0 = 立即答题
-	BankURL           string `json:"bankUrl,omitempty"` // 在线题库地址（空 = 不联网）
-	Schema            int    `json:"schema"`            // 配置迁移版本
+	AutoManage        bool `json:"autoManage"`        // 新设备自动纳管
+	NewDeviceGraceMin int  `json:"newDeviceGraceMin"` // 新设备先给几分钟试用，0 = 立即答题
+
+	// 孩子端答题页的声音：提示音是现场合成的，读题用设备自带中文语音
+	Sound   bool   `json:"sound"`             // 答对/答错/完成的提示音
+	Speak   bool   `json:"speak"`             // 语音念题干
+	BankURL string `json:"bankUrl,omitempty"` // 在线题库地址（空 = 不联网）
+	Schema  int    `json:"schema"`            // 配置迁移版本
 }
 
 type App struct {
@@ -374,34 +378,34 @@ var jobCards = []jobCard{
 
 // jobKeys 职业中文名 -> web/img/job_<key>.jpg 配图文件名（照片取自 Wikimedia Commons，见 web/img/CREDITS.txt）
 var jobKeys = map[string]string{
-	"医生": "doctor",
-	"护士": "nurse",
-	"警察": "police",
-	"消防员": "firefighter",
-	"厨师": "chef",
-	"老师": "teacher",
-	"农民": "farmer",
-	"司机": "driver",
-	"邮递员": "postman",
-	"理发师": "barber",
-	"建筑工人": "worker",
-	"宇航员": "astronaut",
-	"修理工": "mechanic",
-	"快递员": "courier",
-	"外卖员": "delivery",
-	"保安": "security",
-	"服务员": "waiter",
-	"科学家": "scientist",
-	"歌手": "singer",
-	"运动员": "athlete",
-	"程序员": "programmer",
-	"牙医": "dentist",
-	"电工": "electrician",
-	"裁缝": "tailor",
-	"渔民": "fisherman",
-	"兽医": "vet",
+	"医生":    "doctor",
+	"护士":    "nurse",
+	"警察":    "police",
+	"消防员":   "firefighter",
+	"厨师":    "chef",
+	"老师":    "teacher",
+	"农民":    "farmer",
+	"司机":    "driver",
+	"邮递员":   "postman",
+	"理发师":   "barber",
+	"建筑工人":  "worker",
+	"宇航员":   "astronaut",
+	"修理工":   "mechanic",
+	"快递员":   "courier",
+	"外卖员":   "delivery",
+	"保安":    "security",
+	"服务员":   "waiter",
+	"科学家":   "scientist",
+	"歌手":    "singer",
+	"运动员":   "athlete",
+	"程序员":   "programmer",
+	"牙医":    "dentist",
+	"电工":    "electrician",
+	"裁缝":    "tailor",
+	"渔民":    "fisherman",
+	"兽医":    "vet",
 	"图书管理员": "librarian",
-	"保洁员": "cleaner",
+	"保洁员":   "cleaner",
 }
 
 // 生活辨别：日常该怎么做 / 哪个对
@@ -1231,6 +1235,12 @@ func (a *App) loadConfig() {
 			}
 		}
 		a.cfg.Schema = 5
+	}
+	// v6：孩子端加声音，老配置默认两个都开（家长在设置里随时能关）
+	if a.cfg.Schema < 6 {
+		a.cfg.Sound = true
+		a.cfg.Speak = true
+		a.cfg.Schema = 6
 	}
 	if a.cfg.NewDeviceGraceMin < 0 || a.cfg.NewDeviceGraceMin > 120 {
 		a.cfg.NewDeviceGraceMin = 5
@@ -2303,13 +2313,14 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 	}
 	preview := r.URL.Query().Get("preview") == "1"
 	if d.Policy == nil {
-		writeJSON(w, 200, map[string]interface{}{"state": "ok", "mac": d.MAC, "device": a.name(d), "minutes": 0, "questions": []interface{}{}})
+		writeJSON(w, 200, map[string]interface{}{"state": "ok", "mac": d.MAC, "device": a.name(d), "minutes": 0, "questions": []interface{}{}, "sound": a.cfg.Sound, "speak": a.cfg.Speak})
 		return
 	}
 	if !d.Blocked && !d.QuizPending && !preview {
 		writeJSON(w, 200, map[string]interface{}{
 			"state": "ok", "mac": d.MAC, "device": a.name(d), "minutes": d.Policy.Minutes,
 			"remain": d.Policy.Minutes*60 - d.UsedSec, "questions": []interface{}{},
+			"sound": a.cfg.Sound, "speak": a.cfg.Speak,
 		})
 		return
 	}
@@ -2333,6 +2344,8 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 		"random":    d.Policy.Random,
 		"questions": publicQuestions(qs),
 		"preview":   preview,
+		"sound":     a.cfg.Sound,
+		"speak":     a.cfg.Speak,
 	})
 }
 
@@ -2644,7 +2657,7 @@ const bankMaxBytes = 4 << 20 // 题库文件上限 4MB，防止拉个视频回�
 
 // configSchema 当前配置版本；家长保存设置时必须原样带回，
 // 否则下次启动会重新跑迁移把 autoManage 之类的改动冲掉。
-const configSchema = 5
+const configSchema = 6
 
 // 默认在线题库：放在用户自己的更新通道上，拉不到就用内置生成题，不影响管控
 const defaultBankURL = "https://888888666.xyz/upd/quizgate/bank.json"

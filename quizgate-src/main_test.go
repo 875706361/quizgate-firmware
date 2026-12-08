@@ -835,8 +835,8 @@ func TestSchemaMigrationAddsNewTypes(t *testing.T) {
 			t.Fatalf("%s 的题型没有补上 %s: %v", lvl, want, b.cfg.Types[lvl])
 		}
 	}
-	if b.cfg.Schema != 5 {
-		t.Fatalf("schema 应升到 5，实际 %d", b.cfg.Schema)
+	if b.cfg.Schema != configSchema {
+		t.Fatalf("schema 应升到 %d，实际 %d", configSchema, b.cfg.Schema)
 	}
 }
 
@@ -1076,5 +1076,68 @@ func TestMistakesCapped(t *testing.T) {
 	merged := mergeMistakes([]Mistake{{QID: "a", Choice: "1"}}, []Mistake{{QID: "b", Choice: "2"}})
 	if len(merged) != 2 {
 		t.Fatalf("归并后应有 2 条: %d", len(merged))
+	}
+}
+
+func TestSoundSettingsReachKidPage(t *testing.T) {
+	// 老配置（schema 5，没有 sound/speak）启动后应该默认开声音，且版本升到 6
+	a := newTestApp(t)
+	a.cfg.Schema = 5
+	a.cfg.Sound, a.cfg.Speak = false, false
+	a.saveConfig()
+	a.cfg = Config{}
+	a.loadConfig()
+	if a.cfg.Schema != 6 || !a.cfg.Sound || !a.cfg.Speak {
+		t.Fatalf("老配置迁移应默认开声音: schema=%d sound=%v speak=%v", a.cfg.Schema, a.cfg.Sound, a.cfg.Speak)
+	}
+
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+
+	qs := genBank("k", []string{"add", "count"}, 2)
+	b, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "minutes": 30, "questions": qs})
+	doJSON(t, srv, "POST", "/api/push", string(b), "")
+	doJSON(t, srv, "POST", "/api/device/AA:BB:CC:DD:EE:01/lock", "{}", "")
+
+	_, quiz := doJSON(t, srv, "GET", "/api/quiz?mac=AA:BB:CC:DD:EE:01", "", "")
+	if quiz["state"] != "locked" {
+		t.Fatalf("应进入答题页: %v", quiz["state"])
+	}
+	if quiz["sound"] != true || quiz["speak"] != true {
+		t.Fatalf("答题页应下发默认开声音: sound=%v speak=%v", quiz["sound"], quiz["speak"])
+	}
+
+	// 家长关掉两个开关后，孩子端必须收到 false
+	cb, _ := json.Marshal(map[string]interface{}{
+		"enabled": true, "lan": "br-lan", "defaultMinutes": 30, "portalPort": 8080,
+		"sound": false, "speak": false, "schema": 6,
+	})
+	if res, _ := doJSON(t, srv, "POST", "/api/config", string(cb), ""); res.StatusCode != 200 {
+		t.Fatalf("保存设置失败: %d", res.StatusCode)
+	}
+	if a.cfg.Sound || a.cfg.Speak {
+		t.Fatal("保存后应为关闭")
+	}
+	_, quiz = doJSON(t, srv, "GET", "/api/quiz?mac=AA:BB:CC:DD:EE:01", "", "")
+	if quiz["sound"] != false || quiz["speak"] != false {
+		t.Fatalf("关掉后孩子端应收到 false: sound=%v speak=%v", quiz["sound"], quiz["speak"])
+	}
+
+	// 两个页面都要引到 sound.js，嵌入资源里也得真有这个文件
+	for _, f := range []string{"web/kid.html", "web/index.html"} {
+		b, err := webFiles.ReadFile(f)
+		if err != nil {
+			t.Fatalf("%s 读不到: %v", f, err)
+		}
+		if !strings.Contains(string(b), "/sound.js") {
+			t.Fatalf("%s 没引入 /sound.js", f)
+		}
+	}
+	js, err := webFiles.ReadFile("web/sound.js")
+	if err != nil || len(js) < 800 {
+		t.Fatalf("sound.js 没内嵌或内容为空: %v", err)
+	}
+	if !strings.Contains(string(js), "AudioContext") || !strings.Contains(string(js), "speechSynthesis") {
+		t.Fatal("sound.js 应同时有合成音效和语音读题")
 	}
 }

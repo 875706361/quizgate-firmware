@@ -731,6 +731,8 @@ function fillSettings() {
   $("#set-minutes").value = state.config.defaultMinutes || 30;
   $("#set-reset").checked = !!state.config.resetMidnight;
   $("#set-automanage").checked = state.config.autoManage !== false;
+  $("#set-sound").checked = state.config.sound !== false;
+  $("#set-speak").checked = state.config.speak !== false;
   $("#set-grace").value = state.config.newDeviceGraceMin === undefined ? 5 : state.config.newDeviceGraceMin;
 }
 
@@ -740,6 +742,8 @@ async function saveSettings() {
     lan: $("#set-lan").value.trim() || "br-lan",
     defaultMinutes: Number($("#set-minutes").value) || 30,
     resetMidnight: $("#set-reset").checked,
+    sound: $("#set-sound").checked,
+    speak: $("#set-speak").checked,
     autoManage: $("#set-automanage").checked,
     newDeviceGraceMin: Math.max(0, Math.min(120, Number($("#set-grace").value) || 0)),
     portalPort: state.config.portalPort || 8080,
@@ -891,6 +895,24 @@ function bind() {
     } catch (e) { toast(e.message); }
   });
   $("#save-settings").addEventListener("click", saveSettings);
+  // 试听：家长本机就能听到孩子答题时的声音（关掉开关后试听也静音，所见即所得）
+  if (window.QGSound) {
+    QGSound.init({ sound: true, speak: false });
+    $("#try-sound").addEventListener("click", () => {
+      const on = $("#set-sound").checked;
+      QGSound.set({ sound: on });
+      if (!on) { toast("提示音已关，孩子端也不会响"); return; }
+      QGSound.right();
+      setTimeout(() => QGSound.done(), 380);
+    });
+    $("#try-speak").addEventListener("click", () => {
+      const on = $("#set-speak").checked;
+      QGSound.set({ sound: false, speak: on });
+      if (!on) { toast("语音读题已关"); return; }
+      QGSound.say("树上有三只小鸟，又飞来两只，一共几只？");
+      setTimeout(() => QGSound.set({ sound: true }), 100);
+    });
+  }
   $("#repair-nft").addEventListener("click", repairNft);
   $("#warn-repair").addEventListener("click", repairNft);
   $("#diag-fix").addEventListener("click", repairNft);

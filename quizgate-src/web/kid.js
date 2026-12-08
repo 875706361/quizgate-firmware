@@ -14,6 +14,9 @@ let answers = {};
 let wrongTries = 0;
 let locked = false;
 
+// 音效/读题的壳：老固件没有 sound.js 也不会报错
+const S = window.QGSound || { init(){}, set(){}, tap(){}, right(){}, wrong(){}, done(){}, say(){}, stop(){} };
+
 function fmtMin(sec) {
   const m = Math.round(sec / 60);
   return m >= 60 ? `${Math.floor(m / 60)} 小时${m % 60 ? " " + (m % 60) + " 分" : ""}` : `${m} 分钟`;
@@ -26,7 +29,8 @@ function boot() {
     try {
       const d = JSON.parse(sessionStorage.getItem("qg-draft") || "null");
       if (d && d.questions && d.questions.length) {
-        quiz = { state: "locked", device: d.device, minutes: d.minutes, questions: d.questions, preview: true };
+        quiz = { state: "locked", device: d.device, minutes: d.minutes, questions: d.questions, preview: true, sound: d.sound, speak: d.speak };
+        S.init(quiz);
         return renderQuiz();
       }
     } catch (e) {}
@@ -36,6 +40,7 @@ function boot() {
     .then(r => r.json())
     .then(data => {
       quiz = data;
+      S.init(data);
       if (data.state === "locked") renderQuiz();
       else if (data.state === "ok") renderOk(data);
       else renderError(data.error || "没有找到你的设备");
@@ -110,11 +115,13 @@ function drawQuestion() {
   document.querySelectorAll("#opts .opt").forEach(btn => {
     btn.addEventListener("click", () => pick(btn, q));
   });
+  S.say(q.prompt);
 }
 
 function pick(btn, q) {
   if (locked) return;
   locked = true;
+  S.tap();
   const val = btn.dataset.v;
   // 答案保存在路由器上，这里只问一句「对不对」
   fetch("/api/quiz/check", {
@@ -123,6 +130,7 @@ function pick(btn, q) {
     body: JSON.stringify({ mac: params.get("mac") || quiz.mac || "", id: q.id, choice: val }),
   }).then(r => r.json()).then(res => {
     if (res.ok) {
+      S.right();
       btn.classList.add("right");
       answers[q.id] = val;
       setTimeout(() => {
@@ -140,6 +148,7 @@ function pick(btn, q) {
 function fail(btn) {
   locked = false;
   wrongTries++;
+  S.wrong();
   btn.classList.add("wrong");
   setTimeout(() => btn.classList.remove("wrong"), 380);
   if (wrongTries >= 1) $("#hint").classList.add("on");
@@ -160,6 +169,7 @@ function submit() {
 }
 
 function showDone(minutes) {
+  S.done();
   card.innerHTML = `<div class="done">
     <div class="big">🎉</div>
     <h1>全部答对，太厉害了！</h1>
