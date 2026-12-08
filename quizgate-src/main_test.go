@@ -1079,6 +1079,32 @@ func TestMistakesCapped(t *testing.T) {
 	}
 }
 
+func TestSpeakEveryDefaultShortened(t *testing.T) {
+	// v8：老默认 12 秒对小孩太长，升级时自动缩到 5 秒；
+	// 但家长自己调过的秒数（比如 9 秒）必须原封不动。
+	for _, tc := range []struct{ saved, want int }{{12, defaultSpeakEvery}, {9, 9}, {0, 0}, {30, 30}} {
+		a := newTestApp(t)
+		a.cfg.Schema = 7
+		a.cfg.SpeakEvery = tc.saved
+		a.saveConfig()
+		a.cfg = Config{}
+		a.loadConfig()
+		if a.cfg.Schema != configSchema {
+			t.Fatalf("迁移后 schema 应为 %d, 实际 %d", configSchema, a.cfg.Schema)
+		}
+		if a.cfg.SpeakEvery != tc.want {
+			t.Fatalf("saved=%d 迁移后应 %d, 实际 %d", tc.saved, tc.want, a.cfg.SpeakEvery)
+		}
+	}
+	// 全新安装（无配置文件）也要是短间隔
+	a := newTestApp(t)
+	a.cfg = Config{}
+	a.loadConfig()
+	if a.cfg.SpeakEvery != defaultSpeakEvery {
+		t.Fatalf("全新安装默认应为 %d 秒, 实际 %d", defaultSpeakEvery, a.cfg.SpeakEvery)
+	}
+}
+
 func TestSoundSettingsReachKidPage(t *testing.T) {
 	// 老配置（schema 5，没有 sound/speak）启动后应该默认开声音，且版本升到 6
 	a := newTestApp(t)
@@ -1090,8 +1116,8 @@ func TestSoundSettingsReachKidPage(t *testing.T) {
 	if a.cfg.Schema != configSchema || !a.cfg.Sound || !a.cfg.Speak {
 		t.Fatalf("老配置迁移应默认开声音: schema=%d sound=%v speak=%v", a.cfg.Schema, a.cfg.Sound, a.cfg.Speak)
 	}
-	if a.cfg.SpeakEvery != 12 {
-		t.Fatalf("老配置迁移应默认 12 秒重念一遍, 实际 %d", a.cfg.SpeakEvery)
+	if a.cfg.SpeakEvery != defaultSpeakEvery {
+		t.Fatalf("老配置迁移应默认 %d 秒重念一遍, 实际 %d", defaultSpeakEvery, a.cfg.SpeakEvery)
 	}
 
 	srv := httptest.NewServer(a.routes())
@@ -1109,8 +1135,8 @@ func TestSoundSettingsReachKidPage(t *testing.T) {
 	if quiz["sound"] != true || quiz["speak"] != true {
 		t.Fatalf("答题页应下发默认开声音: sound=%v speak=%v", quiz["sound"], quiz["speak"])
 	}
-	if quiz["speakEvery"] != float64(12) {
-		t.Fatalf("答题页应下发 12 秒重念间隔, 实际 %v", quiz["speakEvery"])
+	if quiz["speakEvery"] != float64(defaultSpeakEvery) {
+		t.Fatalf("答题页应下发默认 %d 秒重念间隔, 实际 %v", defaultSpeakEvery, quiz["speakEvery"])
 	}
 
 	// 家长关掉两个开关后，孩子端必须收到 false

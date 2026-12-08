@@ -734,7 +734,7 @@ function fillSettings() {
   $("#set-automanage").checked = state.config.autoManage !== false;
   $("#set-sound").checked = state.config.sound !== false;
   $("#set-speak").checked = state.config.speak !== false;
-  $("#set-speak-every").value = state.config.speakEvery === undefined ? 12 : state.config.speakEvery;
+  $("#set-speak-every").value = state.config.speakEvery === undefined ? 5 : state.config.speakEvery;
   $("#set-grace").value = state.config.newDeviceGraceMin === undefined ? 5 : state.config.newDeviceGraceMin;
 }
 

@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.17"
+var appVersion = "1.5.18"
 
 const nftTable = "quizgate"
 
@@ -1243,10 +1243,18 @@ func (a *App) loadConfig() {
 		a.cfg.Speak = true
 		a.cfg.Schema = 6
 	}
-	// v7：孩子发呆不答题时，默认每 12 秒把题干再念一遍（0 = 只念一次）
+	// v7：孩子发呆不答题时，自动把题干再念一遍（0 = 只念一次）
 	if a.cfg.Schema < 7 {
-		a.cfg.SpeakEvery = 12
+		a.cfg.SpeakEvery = defaultSpeakEvery
 		a.cfg.Schema = 7
+	}
+	// v8：默认间隔从 12 秒缩到 5 秒；只改「还停在老默认值」的配置，
+	// 家长自己调过的秒数一律保留。
+	if a.cfg.Schema < 8 {
+		if a.cfg.SpeakEvery == 12 {
+			a.cfg.SpeakEvery = defaultSpeakEvery
+		}
+		a.cfg.Schema = 8
 	}
 	if a.cfg.SpeakEvery < 0 {
 		a.cfg.SpeakEvery = 0
@@ -2677,7 +2685,11 @@ const bankMaxBytes = 4 << 20 // 题库文件上限 4MB，防止拉个视频回�
 
 // configSchema 当前配置版本；家长保存设置时必须原样带回，
 // 否则下次启动会重新跑迁移把 autoManage 之类的改动冲掉。
-const configSchema = 7
+const configSchema = 8
+
+// defaultSpeakEvery 孩子发呆多久再念遍题干（秒）。5 秒是实测下来的平衡点：
+// 孩子刚看完题还没想完不会被追着念，真走神了又能很快拉回来。
+const defaultSpeakEvery = 5
 
 // 默认在线题库：放在用户自己的更新通道上，拉不到就用内置生成题，不影响管控
 const defaultBankURL = "https://888888666.xyz/upd/quizgate/bank.json"
