@@ -1087,8 +1087,11 @@ func TestSoundSettingsReachKidPage(t *testing.T) {
 	a.saveConfig()
 	a.cfg = Config{}
 	a.loadConfig()
-	if a.cfg.Schema != 6 || !a.cfg.Sound || !a.cfg.Speak {
+	if a.cfg.Schema != configSchema || !a.cfg.Sound || !a.cfg.Speak {
 		t.Fatalf("老配置迁移应默认开声音: schema=%d sound=%v speak=%v", a.cfg.Schema, a.cfg.Sound, a.cfg.Speak)
+	}
+	if a.cfg.SpeakEvery != 12 {
+		t.Fatalf("老配置迁移应默认 12 秒重念一遍, 实际 %d", a.cfg.SpeakEvery)
 	}
 
 	srv := httptest.NewServer(a.routes())
@@ -1106,11 +1109,14 @@ func TestSoundSettingsReachKidPage(t *testing.T) {
 	if quiz["sound"] != true || quiz["speak"] != true {
 		t.Fatalf("答题页应下发默认开声音: sound=%v speak=%v", quiz["sound"], quiz["speak"])
 	}
+	if quiz["speakEvery"] != float64(12) {
+		t.Fatalf("答题页应下发 12 秒重念间隔, 实际 %v", quiz["speakEvery"])
+	}
 
 	// 家长关掉两个开关后，孩子端必须收到 false
 	cb, _ := json.Marshal(map[string]interface{}{
 		"enabled": true, "lan": "br-lan", "defaultMinutes": 30, "portalPort": 8080,
-		"sound": false, "speak": false, "schema": 6,
+		"sound": false, "speak": false, "speakEvery": 0, "schema": 7,
 	})
 	if res, _ := doJSON(t, srv, "POST", "/api/config", string(cb), ""); res.StatusCode != 200 {
 		t.Fatalf("保存设置失败: %d", res.StatusCode)
@@ -1121,6 +1127,26 @@ func TestSoundSettingsReachKidPage(t *testing.T) {
 	_, quiz = doJSON(t, srv, "GET", "/api/quiz?mac=AA:BB:CC:DD:EE:01", "", "")
 	if quiz["sound"] != false || quiz["speak"] != false {
 		t.Fatalf("关掉后孩子端应收到 false: sound=%v speak=%v", quiz["sound"], quiz["speak"])
+	}
+	if quiz["speakEvery"] != float64(0) {
+		t.Fatalf("填 0 应表示只念一次, 实际 %v", quiz["speakEvery"])
+	}
+	// 超范围的值要夹回来，不能让家长填 99999 秒把设备念疯
+	if a.cfg.SpeakEvery != 0 {
+		t.Fatalf("保存 0 应保持 0, 实际 %d", a.cfg.SpeakEvery)
+	}
+	cb2, _ := json.Marshal(map[string]interface{}{
+		"enabled": true, "lan": "br-lan", "defaultMinutes": 30, "portalPort": 8080,
+		"sound": true, "speak": true, "speakEvery": 9999, "schema": 7,
+	})
+	doJSON(t, srv, "POST", "/api/config", string(cb2), "")
+	if a.cfg.SpeakEvery != 300 {
+		t.Fatalf("9999 秒应夹到上限 300, 实际 %d", a.cfg.SpeakEvery)
+	}
+	// 孩子端要真有「发呆重念」的逻辑
+	kd, _ := webFiles.ReadFile("web/kid.js")
+	if !strings.Contains(string(kd), "startIdleSpeak") || !strings.Contains(string(kd), "speakEvery") {
+		t.Fatal("kid.js 缺少发呆重念逻辑")
 	}
 
 	// 两个页面都要引到 sound.js，嵌入资源里也得真有这个文件

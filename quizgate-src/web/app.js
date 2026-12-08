@@ -718,7 +718,8 @@ async function doPush() {
 
 /* ---------------- 手机预览 ---------------- */
 function previewKid() {
-  const draft = { minutes: state.minutes, questions: state.selected, device: ($("#drawer-device").textContent || "设备") };
+  const draft = { minutes: state.minutes, questions: state.selected, device: ($("#drawer-device").textContent || "设备"),
+    sound: state.config.sound, speak: state.config.speak, speakEvery: state.config.speakEvery };
   sessionStorage.setItem("qg-draft", JSON.stringify(draft));
   $("#phone-frame").src = "/portal?preview=1&draft=1";
   $("#phone-modal").classList.add("on");
@@ -733,6 +734,7 @@ function fillSettings() {
   $("#set-automanage").checked = state.config.autoManage !== false;
   $("#set-sound").checked = state.config.sound !== false;
   $("#set-speak").checked = state.config.speak !== false;
+  $("#set-speak-every").value = state.config.speakEvery === undefined ? 12 : state.config.speakEvery;
   $("#set-grace").value = state.config.newDeviceGraceMin === undefined ? 5 : state.config.newDeviceGraceMin;
 }
 
@@ -744,6 +746,7 @@ async function saveSettings() {
     resetMidnight: $("#set-reset").checked,
     sound: $("#set-sound").checked,
     speak: $("#set-speak").checked,
+    speakEvery: Math.max(0, Math.min(300, Number($("#set-speak-every").value) || 0)),
     autoManage: $("#set-automanage").checked,
     newDeviceGraceMin: Math.max(0, Math.min(120, Number($("#set-grace").value) || 0)),
     portalPort: state.config.portalPort || 8080,

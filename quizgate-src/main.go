@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.16"
+var appVersion = "1.5.17"
 
 const nftTable = "quizgate"
 
@@ -159,6 +159,7 @@ type Config struct {
 	// 孩子端答题页的声音：提示音是现场合成的，读题用设备自带中文语音
 	Sound   bool   `json:"sound"`             // 答对/答错/完成的提示音
 	Speak   bool   `json:"speak"`             // 语音念题干
+	SpeakEvery int `json:"speakEvery"`        // 孩子多久没动就再念一遍题干（秒，0 = 只念一次）
 	BankURL string `json:"bankUrl,omitempty"` // 在线题库地址（空 = 不联网）
 	Schema  int    `json:"schema"`            // 配置迁移版本
 }
@@ -1242,6 +1243,17 @@ func (a *App) loadConfig() {
 		a.cfg.Speak = true
 		a.cfg.Schema = 6
 	}
+	// v7：孩子发呆不答题时，默认每 12 秒把题干再念一遍（0 = 只念一次）
+	if a.cfg.Schema < 7 {
+		a.cfg.SpeakEvery = 12
+		a.cfg.Schema = 7
+	}
+	if a.cfg.SpeakEvery < 0 {
+		a.cfg.SpeakEvery = 0
+	}
+	if a.cfg.SpeakEvery > 300 {
+		a.cfg.SpeakEvery = 300
+	}
 	if a.cfg.NewDeviceGraceMin < 0 || a.cfg.NewDeviceGraceMin > 120 {
 		a.cfg.NewDeviceGraceMin = 5
 	}
@@ -2244,6 +2256,13 @@ func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]string{"error": "新设备试用时长需在 0-120 分钟"})
 		return
 	}
+	// 重念间隔：0 = 只念一次，上限 5 分钟，别让手滑填出个一天一次
+	if req.SpeakEvery < 0 {
+		req.SpeakEvery = 0
+	}
+	if req.SpeakEvery > 300 {
+		req.SpeakEvery = 300
+	}
 	req.Level = normLevel(req.Level)
 	req.Schema = configSchema
 	if req.Types == nil {
@@ -2313,14 +2332,14 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 	}
 	preview := r.URL.Query().Get("preview") == "1"
 	if d.Policy == nil {
-		writeJSON(w, 200, map[string]interface{}{"state": "ok", "mac": d.MAC, "device": a.name(d), "minutes": 0, "questions": []interface{}{}, "sound": a.cfg.Sound, "speak": a.cfg.Speak})
+		writeJSON(w, 200, map[string]interface{}{"state": "ok", "mac": d.MAC, "device": a.name(d), "minutes": 0, "questions": []interface{}{}, "sound": a.cfg.Sound, "speak": a.cfg.Speak, "speakEvery": a.cfg.SpeakEvery})
 		return
 	}
 	if !d.Blocked && !d.QuizPending && !preview {
 		writeJSON(w, 200, map[string]interface{}{
 			"state": "ok", "mac": d.MAC, "device": a.name(d), "minutes": d.Policy.Minutes,
 			"remain": d.Policy.Minutes*60 - d.UsedSec, "questions": []interface{}{},
-			"sound": a.cfg.Sound, "speak": a.cfg.Speak,
+			"sound": a.cfg.Sound, "speak": a.cfg.Speak, "speakEvery": a.cfg.SpeakEvery,
 		})
 		return
 	}
@@ -2346,6 +2365,7 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 		"preview":   preview,
 		"sound":     a.cfg.Sound,
 		"speak":     a.cfg.Speak,
+		"speakEvery": a.cfg.SpeakEvery,
 	})
 }
 
@@ -2657,7 +2677,7 @@ const bankMaxBytes = 4 << 20 // 题库文件上限 4MB，防止拉个视频回�
 
 // configSchema 当前配置版本；家长保存设置时必须原样带回，
 // 否则下次启动会重新跑迁移把 autoManage 之类的改动冲掉。
-const configSchema = 6
+const configSchema = 7
 
 // 默认在线题库：放在用户自己的更新通道上，拉不到就用内置生成题，不影响管控
 const defaultBankURL = "https://888888666.xyz/upd/quizgate/bank.json"

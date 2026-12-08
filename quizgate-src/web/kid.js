@@ -13,6 +13,11 @@ let idx = 0;
 let answers = {};
 let wrongTries = 0;
 let locked = false;
+// 发呆重念：孩子一直在动就不念，停手超过 speakEvery 秒就把题干再念一遍
+let speakEvery = 0;
+let lastAct = Date.now();
+let ticking = false;
+let curPrompt = "";
 
 // 音效/读题的壳：老固件没有 sound.js 也不会报错
 const S = window.QGSound || { init(){}, set(){}, tap(){}, right(){}, wrong(){}, done(){}, say(){}, stop(){} };
@@ -29,7 +34,8 @@ function boot() {
     try {
       const d = JSON.parse(sessionStorage.getItem("qg-draft") || "null");
       if (d && d.questions && d.questions.length) {
-        quiz = { state: "locked", device: d.device, minutes: d.minutes, questions: d.questions, preview: true, sound: d.sound, speak: d.speak };
+        quiz = { state: "locked", device: d.device, minutes: d.minutes, questions: d.questions, preview: true, sound: d.sound, speak: d.speak, speakEvery: d.speakEvery };
+        speakEvery = Number(d.speakEvery) || 0;
         S.init(quiz);
         return renderQuiz();
       }
@@ -40,6 +46,7 @@ function boot() {
     .then(r => r.json())
     .then(data => {
       quiz = data;
+      speakEvery = Number(data.speakEvery) || 0;
       S.init(data);
       if (data.state === "locked") renderQuiz();
       else if (data.state === "ok") renderOk(data);
@@ -115,8 +122,32 @@ function drawQuestion() {
   document.querySelectorAll("#opts .opt").forEach(btn => {
     btn.addEventListener("click", () => pick(btn, q));
   });
+  curPrompt = q.prompt;
+  lastAct = Date.now();
   S.say(q.prompt);
+  startIdleSpeak();
 }
+
+function startIdleSpeak() {
+  if (ticking) return;
+  ticking = true;
+  const tick = () => {
+    if (!ticking) return;
+    setTimeout(tick, 1000);
+    if (!speakEvery || !curPrompt) return;
+    if (!quiz || quiz.state !== "locked") { ticking = false; return; }
+    if (document.hidden) return;                      // 切到别的 App 就不念了
+    if (Date.now() - lastAct < speakEvery * 1000) return;
+    const sp = window.speechSynthesis;
+    if (sp && sp.speaking) return;                     // 正在念就不打断，下一拍再看
+    lastAct = Date.now();
+    S.say(curPrompt);
+  };
+  setTimeout(tick, 1000);
+}
+
+["pointerdown", "touchstart", "keydown", "click"].forEach(ev =>
+  document.addEventListener(ev, () => { lastAct = Date.now(); }, { passive: true }));
 
 function pick(btn, q) {
   if (locked) return;
@@ -169,6 +200,7 @@ function submit() {
 }
 
 function showDone(minutes) {
+  curPrompt = "";   // 答完了就不再重复念题
   S.done();
   card.innerHTML = `<div class="done">
     <div class="big">🎉</div>

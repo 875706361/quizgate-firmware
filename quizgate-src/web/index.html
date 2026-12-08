@@ -300,7 +300,7 @@
         <div class="field">
           <div>
             <label>语音读题</label>
-            <p class="muted small">出题后自动用设备自带的中文语音念一遍题干，识字少的孩子也能自己答题（读完点选项才会停）。设备没装中文语音包时不会念，也不会报错。</p>
+            <p class="muted small">出题后自动用设备自带的中文语音念一遍题干，识字少的孩子也能自己答题（孩子一点选项就停，不吵）。设备没装中文语音包时不会念，也不会报错。</p>
           </div>
           <div class="env-right">
             <label class="switch">
@@ -308,6 +308,16 @@
               <span></span>
             </label>
             <button class="btn tiny ghost" id="try-speak">试听</button>
+          </div>
+        </div>
+        <div class="field">
+          <div>
+            <label>发呆多久再念一遍</label>
+            <p class="muted small">孩子盯着题目不动时，隔多久把题干重新念一次（默认 12 秒）。念的时候不会打断正在说的那句；孩子一碰屏幕就重新计时。<b>填 0 表示只念一次</b>，最长 300 秒。</p>
+          </div>
+          <div class="env-right">
+            <input class="inp num" type="number" id="set-speak-every" min="0" max="300" step="1" value="12">
+            <span class="muted small">秒</span>
           </div>
         </div>
       </div>
