@@ -66,6 +66,20 @@ function renderQuiz() {
   drawQuestion();
 }
 
+// visBlock 一题一块图形区：真图优先，其次是小动画，最后才是文字图形
+function visBlock(q) {
+  const big = q.type === "job" ? " big" : "";
+  if (q.visual && isImg(q.visual)) {
+    return `<div class="visual${big}"><img class="vimg" src="${esc(q.visual)}" alt="" onerror="this.parentNode.style.display='none'"></div>`;
+  }
+  if (q.scene && window.QGScene) {
+    const h = window.QGScene.render(q.scene);
+    if (h) return h;
+  }
+  if (q.visual) return `<div class="visual${big}">${esc(q.visual)}</div>`;
+  return "";
+}
+
 function drawQuestion() {
   const q = quiz.questions[idx];
   const total = quiz.questions.length;
@@ -85,9 +99,7 @@ function drawQuestion() {
     <p class="sub">答对全部 <b>${total}</b> 道题，就能再玩 <b>${quiz.minutes}</b> 分钟。</p>
     <div class="dots">${dots}</div>
     <div class="qtag">第 ${idx + 1} / ${total} 题 · ${esc(q.label || "")}</div>
-    ${q.visual ? `<div class="visual${q.type === "job" ? " big" : ""}">${isImg(q.visual)
-      ? `<img class="vimg" src="${esc(q.visual)}" alt="" onerror="this.parentNode.style.display='none'">`
-      : esc(q.visual)}</div>` : ""}
+    ${visBlock(q)}
     <p class="prompt">${esc(q.prompt)}</p>
     <div class="opts cols-${q.options.length === 4 ? 2 : q.options.length === 3 ? 3 : 2}" id="opts">
       ${q.options.map(o => `<button class="opt" data-v="${esc(o)}">${esc(o)}</button>`).join("")}

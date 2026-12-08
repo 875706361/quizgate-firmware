@@ -1,0 +1,82 @@
+/* 题目小动画样式（家长端卡片与孩子端答题页共用） */
+.scn{
+  margin:10px 0 14px;padding:12px 10px 10px;border-radius:18px;
+  background:linear-gradient(160deg,#f5f8ff 0%,#eef4ff 55%,#f7fbff 100%);
+  border:1px solid #e6edff;text-align:center;overflow:hidden;
+}
+.scn-line{display:flex;flex-wrap:wrap;align-items:center;justify-content:center;gap:2px 4px;line-height:1}
+.scn-line.down{margin-top:6px;gap:2px 5px}
+.scn-it{
+  display:inline-block;font-size:26px;line-height:1.1;
+  animation:scnPop .4s cubic-bezier(.2,1.5,.45,1) both;animation-delay:var(--d,0ms);
+}
+.scn-op{font-size:19px;font-weight:800;color:#4f46e5;padding:0 1px;opacity:.85}
+.scn-q{
+  display:inline-block;min-width:30px;height:30px;line-height:30px;border-radius:9px;
+  background:#4f46e5;color:#fff;font-weight:800;font-size:17px;vertical-align:middle;
+  animation:scnPulse 1.5s ease-in-out infinite;
+}
+.scn-it.gone{position:relative;animation:scnAway .9s ease-in-out both;animation-delay:var(--d,0ms)}
+.scn-it.gone::after{
+  content:"✕";position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);
+  font-size:15px;font-weight:800;color:#f43f5e;text-shadow:0 0 3px #fff;
+}
+.scn-grid{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin:0 auto;max-width:330px}
+.scn-box{
+  display:flex;flex-wrap:wrap;gap:1px;justify-content:center;align-items:center;
+  padding:5px 7px;border-radius:11px;background:#fff;border:1.5px dashed #c7d2fe;
+  animation:scnPop .4s cubic-bezier(.2,1.5,.45,1) both;animation-delay:var(--d,0ms);
+}
+.scn-box.empty{min-width:44px;height:34px;border-style:dashed;border-color:#a5b4fc}
+.scn-box.empty .scn-q{min-width:24px;height:24px;line-height:24px;font-size:14px;animation:none}
+.scn-cells{display:flex;flex-wrap:wrap;gap:8px;justify-content:center}
+.scn-cell{display:inline-flex;flex-direction:column;align-items:center;gap:1px;animation:scnPop .4s cubic-bezier(.2,1.5,.45,1) both;animation-delay:var(--d,0ms)}
+.scn-cell b{font-size:24px;font-weight:400;line-height:1.1}
+.scn-cell i{font-style:normal;font-size:11px;font-weight:700;color:#818cf8}
+.scn-shapes{display:flex;gap:14px;justify-content:center;align-items:center;flex-wrap:wrap}
+.scn-shape{
+  font-size:36px;line-height:1;color:#4f46e5;
+  animation:scnWave 2.6s ease-in-out infinite;animation-delay:var(--d,0ms);
+}
+.scn-pattern{display:flex;gap:6px;justify-content:center;flex-wrap:wrap}
+.scn-tile{
+  min-width:34px;height:34px;line-height:34px;border-radius:10px;background:#fff;
+  border:1px solid #e2e8f0;font-size:19px;animation:scnPop .35s cubic-bezier(.2,1.5,.45,1) both;
+  animation-delay:var(--d,0ms);
+}
+.scn-tile.ask{background:#eef2ff;border-color:#c7d2fe;color:#4f46e5;font-weight:800;animation:scnPulse 1.5s ease-in-out infinite}
+.scn-cmp{display:flex;flex-direction:column;gap:4px;align-items:center}
+.scn-hero{display:flex;gap:8px;justify-content:center;align-items:flex-end}
+.scn-big{font-size:56px;line-height:1.05;animation:scnFloat 3s ease-in-out infinite;animation-delay:var(--d,0ms)}
+.scn-cap{margin-top:4px;font-size:12.5px;font-weight:700;color:#64748b;letter-spacing:.02em}
+
+/* 元素多的时候缩一号，别把卡片撑爆 */
+.scn.dense .scn-it{font-size:18px}
+.scn.dense .scn-cell b{font-size:18px}
+.scn.dense .scn-cell i{font-size:10px}
+.scn.dense .scn-box{padding:3px 5px;gap:0}
+
+/* 家长端卡片里的小号预览 */
+.scn.sm{margin:8px 0 0;padding:6px 8px;border-radius:12px}
+.scn.sm .scn-it{font-size:14px}
+.scn.sm .scn-op{font-size:12px}
+.scn.sm .scn-q{min-width:18px;height:18px;line-height:18px;font-size:11px;border-radius:6px}
+.scn.sm .scn-big{font-size:26px}
+.scn.sm .scn-shape{font-size:20px}
+.scn.sm .scn-tile{min-width:20px;height:20px;line-height:20px;font-size:12px;border-radius:6px}
+.scn.sm .scn-cell b{font-size:14px}
+.scn.sm .scn-cell i{font-size:9px}
+.scn.sm .scn-box{padding:2px 4px;border-radius:7px}
+.scn.sm .scn-cap{font-size:11px}
+.scn.sm .scn-line.down{margin-top:2px}
+
+@keyframes scnPop{from{opacity:0;transform:scale(.35) translateY(10px)}to{opacity:1;transform:none}}
+@keyframes scnAway{0%{opacity:1;filter:none}60%{opacity:.55}100%{opacity:.28;transform:translateY(-8px) rotate(-14deg) scale(.86);filter:grayscale(1)}}
+@keyframes scnPulse{0%,100%{transform:scale(1);box-shadow:0 0 0 0 rgba(79,70,229,.25)}50%{transform:scale(1.09);box-shadow:0 0 0 6px rgba(79,70,229,0)}}
+@keyframes scnWave{0%,70%,100%{transform:translateY(0) scale(1);color:#4f46e5}80%{transform:translateY(-6px) scale(1.14);color:#1e1b4b}}
+@keyframes scnFloat{0%,100%{transform:translateY(0)}50%{transform:translateY(-7px)}}
+
+@media (prefers-reduced-motion:reduce){
+  .scn *{animation:none!important}
+  .scn-it.gone{opacity:.3;filter:grayscale(1)}
+}

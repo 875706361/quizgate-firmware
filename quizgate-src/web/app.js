@@ -417,7 +417,7 @@ function renderBank() {
   $("#bank-grid").innerHTML = state.pool.map(q => `
     <div class="bank-card">
       <span class="tag">${typeEmoji(q.type)} ${esc(typeLabel(q.type))}</span>
-      ${visHTML(q.visual)}
+      ${qVisHTML(q)}
       <div class="q">${esc(q.prompt)}</div>
       <div class="opts">${q.options.map(o => `<span class="opt ${o === q.answer ? "right" : ""}">${esc(o)}</span>`).join("")}</div>
     </div>`).join("");
@@ -432,6 +432,16 @@ function visHTML(v) {
   if (!v) return "";
   if (isImgVis(v)) return `<img class="vis-img" src="${esc(v)}" alt="" loading="lazy" onerror="this.style.display='none'">`;
   return `<div class="vis">${esc(v)}</div>`;
+}
+
+// 题目卡片上的图形区：真图 > 小动画 > 文字
+function qVisHTML(q) {
+  if (q && q.visual && isImgVis(q.visual)) return visHTML(q.visual);
+  if (q && q.scene && window.QGScene) {
+    const h = window.QGScene.render(q.scene, { small: true });
+    if (h) return h;
+  }
+  return visHTML(q && q.visual);
 }
 
 let imgAdminList = null;

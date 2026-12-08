@@ -918,3 +918,72 @@ func TestImgOverrideUploadAndReset(t *testing.T) {
 		t.Fatal("reset 后没有回到内嵌图")
 	}
 }
+
+// 每一道生成的题都必须有图或动画：幼儿园/小学、每种题型都抽查一遍。
+func TestEveryGeneratedQuestionHasVisualOrScene(t *testing.T) {
+	for _, lv := range []string{"k", "p"} {
+		for _, ty := range levelTypes[lv] {
+			for i := 0; i < 30; i++ {
+				q := genQuestionAt(lv, ty)
+				hasImg := strings.HasPrefix(q.Visual, "/img/")
+				if q.Scene == nil && !hasImg {
+					t.Fatalf("%s/%s 第 %d 次生成既没配图也没动画：%q", lv, ty, i, q.Prompt)
+				}
+				if q.Scene != nil && q.Scene.Kind == "" {
+					t.Fatalf("%s/%s 场景缺 kind：%q", lv, ty, q.Prompt)
+				}
+			}
+		}
+	}
+}
+
+func TestNormScene(t *testing.T) {
+	if normScene(nil) != nil {
+		t.Fatal("nil 应该还是 nil")
+	}
+	if normScene(&Scene{Kind: "unknown-kind"}) != nil {
+		t.Fatal("不认识的 kind 应该丢掉")
+	}
+	s := normScene(&Scene{Kind: " SUM ", Op: "-", A: 999, B: -3, Glyph: "🍎🍎🍎🍎🍎🍎🍎🍎🍎🍎🍎"})
+	if s == nil {
+		t.Fatal("合法 kind 不该被丢")
+	}
+	if s.Kind != "sum" || s.Op != "-" {
+		t.Fatalf("kind/op 没归一：%q %q", s.Kind, s.Op)
+	}
+	if s.A != 24 || s.B != 0 {
+		t.Fatalf("数字没夹住：a=%d b=%d", s.A, s.B)
+	}
+	if len([]rune(s.Glyph)) > 8 {
+		t.Fatalf("图形太长：%d 个字符", len([]rune(s.Glyph)))
+	}
+
+	big := normScene(&Scene{Kind: "shapes", Glyphs: []string{"○", " ", "△", "□", "★", "1", "2", "3", "4", "5", "6", "7", "8", "9"}})
+	if len(big.Glyphs) > 12 {
+		t.Fatalf("glyphs 没截断：%d", len(big.Glyphs))
+	}
+	for _, g := range big.Glyphs {
+		if strings.TrimSpace(g) == "" {
+			t.Fatal("空白 glyph 应该被过滤")
+		}
+	}
+}
+
+// 题库里带 scene 的题，下发给孩子端时必须把 scene 一起带下去。
+func TestPublicQuestionsCarryScene(t *testing.T) {
+	qs := normalizeBank([]Question{{
+		Type: "add", Prompt: "2 加 3 等于几？", Options: []string{"4", "5", "6"}, Answer: "5",
+		Scene: &Scene{Kind: "sum", Op: "+", A: 2, B: 3, Glyph: "🍎"},
+	}})
+	if len(qs) != 1 {
+		t.Fatalf("题目被误删：%d", len(qs))
+	}
+	if qs[0].Scene == nil || qs[0].Scene.A != 2 || qs[0].Scene.B != 3 {
+		t.Fatalf("scene 没保留：%+v", qs[0].Scene)
+	}
+	pub := publicQuestions(qs)
+	sc, ok := pub[0]["scene"].(*Scene)
+	if !ok || sc == nil || sc.Kind != "sum" {
+		t.Fatalf("下发数据里没有 scene：%#v", pub[0]["scene"])
+	}
+}

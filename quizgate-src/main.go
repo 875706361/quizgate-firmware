@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.13"
+var appVersion = "1.5.14"
 
 const nftTable = "quizgate"
 
@@ -42,9 +42,25 @@ type Question struct {
 	Label   string   `json:"label"`
 	Prompt  string   `json:"prompt"`
 	Visual  string   `json:"visual"`
+	Scene   *Scene   `json:"scene,omitempty"`
 	Options []string `json:"options"`
 	Answer  string   `json:"answer"`
 	Hint    string   `json:"hint"`
+}
+
+// Scene 是题目的小动画描述：孩子端用纯 HTML/CSS 画出来，离线可用、不占体积。
+// 没配 visual 的题也一定配一个 scene，这样每题都有图或动画。
+type Scene struct {
+	Kind    string   `json:"kind"`             // sum | count | groups | split | shapes | pattern | compare | icon
+	Op      string   `json:"op,omitempty"`     // sum 用：+ - ×
+	Glyph   string   `json:"glyph,omitempty"`  // 主图形（emoji）
+	Glyph2  string   `json:"glyph2,omitempty"` // compare 用：右边那一组
+	Glyphs  []string `json:"glyphs,omitempty"` // shapes/pattern/icon 用
+	A       int      `json:"a,omitempty"`
+	B       int      `json:"b,omitempty"`
+	Per     int      `json:"per,omitempty"`
+	Groups  int      `json:"groups,omitempty"`
+	Caption string   `json:"caption,omitempty"`
 }
 
 type Policy struct {
@@ -282,7 +298,32 @@ func mkQuestionAt(level, typ, prompt, visual string, options []string, answer, h
 	}
 }
 
-// 职业分辨：一句「他是谁」的线索 + 四个职业选项
+// withScene 给题目挂上小动画；生成器里每道题都带一个，
+// 这样即使没有在线题库、没有配图，孩子端也不会出现"纯文字题"。
+func withScene(q Question, s Scene) Question {
+	q.Scene = normScene(&s)
+	return q
+}
+
+// lifeGlyph 从生活题里挑一个贴题的 emoji 当动画主角
+func lifeGlyph(p string) string {
+	for _, kv := range lifeGlyphs {
+		if strings.Contains(p, kv[0]) {
+			return kv[1]
+		}
+	}
+	return "💡"
+}
+
+var lifeGlyphs = [][2]string{
+	{"红灯", "🚦"}, {"斑马线", "🚸"}, {"饭前", "🧼"}, {"洗", "🧼"},
+	{"雨伞", "☂️"}, {"打雷", "⛈️"}, {"水果", "🍎"}, {"插座", "🔌"},
+	{"陌生", "🙅"}, {"敲门", "🚪"}, {"睡觉", "🪥"}, {"刷牙", "🪥"},
+	{"着火", "🔥"}, {"消防", "🧯"}, {"指甲", "✂️"}, {"冬天", "🧥"},
+	{"垃圾", "🗑️"}, {"汤", "🧻"}, {"喷嚏", "🤧"}, {"走散", "🏬"},
+	{"水壶", "🫖"}, {"开水", "🫖"}, {"绘本", "📚"}, {"书架", "📚"},
+}
+
 type jobCard struct{ icon, name, clue, hint string }
 
 var jobCards = []jobCard{
@@ -396,16 +437,18 @@ func genQuestionAt(level, typ string) Question {
 			b = 10 - a
 		}
 		ans := a + b
-		return mkQuestion(typ, "一共有几个？", rep(e, a)+"  +  "+rep(e, b),
+		return withScene(mkQuestion(typ, "一共有几个？", rep(e, a)+"  +  "+rep(e, b),
 			numOptions(ans, []int{ans - 1, ans + 1, ans + 2}), strconv.Itoa(ans),
-			fmt.Sprintf("先数左边 %d 个，再往后数 %d 个", a, b))
+			fmt.Sprintf("先数左边 %d 个，再往后数 %d 个", a, b)),
+			Scene{Kind: "sum", Op: "+", A: a, B: b, Glyph: e})
 	case "sub":
 		a := 4 + rand.Intn(6) // 4..9
 		b := 1 + rand.Intn(a-2)
 		ans := a - b
-		return mkQuestion(typ, fmt.Sprintf("篮子里有 %d 个%s，拿走 %d 个，还剩几个？", a, e, b), rep(e, a),
+		return withScene(mkQuestion(typ, fmt.Sprintf("篮子里有 %d 个%s，拿走 %d 个，还剩几个？", a, e, b), rep(e, a),
 			numOptions(ans, []int{ans + 1, ans - 1, ans + 2}), strconv.Itoa(ans),
-			fmt.Sprintf("从 %d 往前数 %d 个数", a, b))
+			fmt.Sprintf("从 %d 往前数 %d 个数", a, b)),
+			Scene{Kind: "sum", Op: "-", A: a, B: b, Glyph: e})
 	case "compare":
 		l := 2 + rand.Intn(5)
 		r := 2 + rand.Intn(5)
@@ -415,9 +458,10 @@ func genQuestionAt(level, typ string) Question {
 		} else if r == l {
 			ans = "一样多"
 		}
-		return mkQuestion(typ, "哪一边更多呢？", "左边 "+rep(e, l)+"\n右边 "+rep("🐟", r),
+		return withScene(mkQuestion(typ, "哪一边更多呢？", "左边 "+rep(e, l)+"\n右边 "+rep("🐟", r),
 			shuffleStrings([]string{"左边多", "右边多", "一样多"}), ans,
-			"两边一个一个配对，剩下没人配的那边更多")
+			"两边一个一个配对，剩下没人配的那边更多"),
+			Scene{Kind: "compare", A: l, B: r, Glyph: e, Glyph2: "🐟"})
 	case "shape":
 		type sh struct{ icon, name string }
 		all := []sh{{"▲", "三角形"}, {"●", "圆形"}, {"■", "正方形"}, {"★", "星星"}}
@@ -426,8 +470,10 @@ func genQuestionAt(level, typ string) Question {
 		for _, s := range all {
 			opts = append(opts, s.icon)
 		}
-		return mkQuestion(typ, "点一点，"+target.name+"在哪里？", "",
-			shuffleStrings(opts), target.icon, "三角形有 3 个尖尖的角哦")
+		icons := []string{all[0].icon, all[1].icon, all[2].icon, all[3].icon}
+		return withScene(mkQuestion(typ, "点一点，"+target.name+"在哪里？", "",
+			shuffleStrings(opts), target.icon, "三角形有 3 个尖尖的角哦"),
+			Scene{Kind: "shapes", Glyphs: icons})
 	case "pattern":
 		pairs := [][2]string{{"🔴", "🔵"}, {"🌞", "🌙"}, {"🐰", "🥕"}, {"🔺", "🔻"}}
 		p := pairs[rand.Intn(len(pairs))]
@@ -437,8 +483,13 @@ func genQuestionAt(level, typ string) Question {
 			sb.WriteString(p[0] + p[1])
 		}
 		sb.WriteString(p[0] + "❓")
-		return mkQuestion(typ, "找规律，问号后面应该是什么？", sb.String(),
-			shuffleStrings([]string{p[0], p[1]}), p[1], "看看前面是不是一直两个两个重复出现")
+		seq := make([]string, 0, 2*n)
+		for i := 0; i < n; i++ {
+			seq = append(seq, p[0], p[1])
+		}
+		return withScene(mkQuestion(typ, "找规律，问号后面应该是什么？", sb.String(),
+			shuffleStrings([]string{p[0], p[1]}), p[1], "看看前面是不是一直两个两个重复出现"),
+			Scene{Kind: "pattern", Glyphs: seq})
 
 	case "job":
 		card := jobCards[rand.Intn(len(jobCards))]
@@ -457,7 +508,8 @@ func genQuestionAt(level, typ string) Question {
 	case "life":
 		card := lifeCards[rand.Intn(len(lifeCards))]
 		opts := append([]string{card.answer}, card.wrong...)
-		return mkQuestionAt(level, typ, card.prompt, "", shuffleStrings(opts), card.answer, card.hint)
+		return withScene(mkQuestionAt(level, typ, card.prompt, "", shuffleStrings(opts), card.answer, card.hint),
+			Scene{Kind: "icon", Glyph: lifeGlyph(card.prompt)})
 
 	// ---------------- 小学
 	case "add20":
@@ -467,23 +519,29 @@ func genQuestionAt(level, typ string) Question {
 			b = 20 - a
 		}
 		ans := a + b
-		return mkQuestion(typ, "算一算，答案是多少？", fmt.Sprintf("%d + %d = ?", a, b),
+		return withScene(mkQuestion(typ, "算一算，答案是多少？", fmt.Sprintf("%d + %d = ?", a, b),
 			numOptions(ans, []int{ans - 2, ans + 1, ans + 2, ans - 10}), strconv.Itoa(ans),
-			fmt.Sprintf("把 %d 拆成 %d 和 %d，先凑十", b, 10-a%10, b-(10-a%10)))
+			fmt.Sprintf("把 %d 拆成 %d 和 %d，先凑十", b, 10-a%10, b-(10-a%10))),
+			Scene{Kind: "sum", Op: "+", A: a, B: b, Glyph: "🟦"})
 	case "mul":
 		a := 2 + rand.Intn(8)
 		b := 2 + rand.Intn(8)
 		ans := a * b
-		return mkQuestion(typ, "背一背乘法口诀，等于几？", fmt.Sprintf("%d × %d = ?", a, b),
+		sc := Scene{Kind: "groups", A: a, Per: a, B: b, Groups: b, Glyph: "🍪"}
+		if a*b > 24 { // 元素太多，退化成「主角 + 说明」，别把卡片撑爆
+			sc = Scene{Kind: "icon", Glyph: "✖️", Caption: fmt.Sprintf("每份 %d 个，一共 %d 份", a, b)}
+		}
+		return withScene(mkQuestion(typ, "背一背乘法口诀，等于几？", fmt.Sprintf("%d × %d = ?", a, b),
 			numOptions(ans, []int{ans - a, ans + a, ans - 1, ans + 2}), strconv.Itoa(ans),
-			fmt.Sprintf("想一想「%d 几得 %d」的口诀", a, ans))
+			fmt.Sprintf("想一想「%d 几得 %d」的口诀", a, ans)), sc)
 	case "div":
 		b := 2 + rand.Intn(8)
 		q := 2 + rand.Intn(8)
 		a := b * q
-		return mkQuestion(typ, "平均分一分，每份是多少？", fmt.Sprintf("%d ÷ %d = ?", a, b),
+		return withScene(mkQuestion(typ, "平均分一分，每份是多少？", fmt.Sprintf("%d ÷ %d = ?", a, b),
 			numOptions(q, []int{q + 1, q - 1, q + 2}), strconv.Itoa(q),
-			fmt.Sprintf("想一想 %d 乘几等于 %d", b, a))
+			fmt.Sprintf("想一想 %d 乘几等于 %d", b, a)),
+			Scene{Kind: "split", A: a, B: b, Glyph: "🍎"})
 	case "cmp2":
 		x := 11 + rand.Intn(80)
 		y := 11 + rand.Intn(80)
@@ -494,12 +552,14 @@ func genQuestionAt(level, typ string) Question {
 		if y > x {
 			ans = y
 		}
-		return mkQuestion(typ, "下面哪个数更大？", fmt.Sprintf("%d      %d", x, y),
+		return withScene(mkQuestion(typ, "下面哪个数更大？", fmt.Sprintf("%d      %d", x, y),
 			shuffleStrings([]string{strconv.Itoa(x), strconv.Itoa(y)}), strconv.Itoa(ans),
-			"先比十位，十位一样再比个位")
+			"先比十位，十位一样再比个位"),
+			Scene{Kind: "icon", Glyphs: []string{strconv.Itoa(x), strconv.Itoa(y)}, Caption: "比一比哪个数大"})
 	case "word":
 		kind := rand.Intn(4)
 		var prompt, visual, hint string
+		sc := Scene{Kind: "icon", Glyph: "📖"}
 		var ans int
 		switch kind {
 		case 0:
@@ -508,28 +568,32 @@ func genQuestionAt(level, typ string) Question {
 			ans = a - b
 			prompt = fmt.Sprintf("小明有 %d 颗糖，吃掉了 %d 颗，还剩几颗？", a, b)
 			hint = "吃掉就是减去"
+			sc = Scene{Kind: "sum", Op: "-", A: a, B: b, Glyph: "🍬"}
 		case 1:
 			a := 5 + rand.Intn(9)
 			b := 5 + rand.Intn(9)
 			ans = a + b
 			prompt = fmt.Sprintf("班里有 %d 个男生，%d 个女生，一共有多少人？", a, b)
 			hint = "一共就是把两部分合起来"
+			sc = Scene{Kind: "sum", Op: "+", A: a, B: b, Glyph: "🧒", Glyph2: "👧"}
 		case 2:
 			a := 2 + rand.Intn(8)
 			b := 2 + rand.Intn(8)
 			ans = a * b
 			prompt = fmt.Sprintf("一本书每天看 %d 页，%d 天看完，这本书一共多少页？", a, b)
 			hint = "每天看的页数乘天数"
+			sc = Scene{Kind: "groups", Per: a, Groups: b, A: a, B: b, Glyph: "📄"}
 		default:
 			b := 2 + rand.Intn(7)
 			q := 2 + rand.Intn(8)
 			ans = q
 			prompt = fmt.Sprintf("有 %d 个苹果，平均分给 %d 个小朋友，每人分到几个？", b*q, b)
 			hint = "平均分就是用除法"
+			sc = Scene{Kind: "split", A: b * q, B: b, Glyph: "🍎"}
 		}
 		visual = ""
-		return mkQuestion(typ, prompt, visual,
-			numOptions(ans, []int{ans + 1, ans - 1, ans + 3, ans - 2}), strconv.Itoa(ans), hint)
+		return withScene(mkQuestion(typ, prompt, visual,
+			numOptions(ans, []int{ans + 1, ans - 1, ans + 3, ans - 2}), strconv.Itoa(ans), hint), sc)
 	case "seq":
 		d := 2 + rand.Intn(8)
 		start := 1 + rand.Intn(9)
@@ -538,16 +602,18 @@ func genQuestionAt(level, typ string) Question {
 			nums = append(nums, strconv.Itoa(start+i*d))
 		}
 		ans := start + 4*d
-		return mkQuestion(typ, "找规律，问号处应该填几？", strings.Join(nums, ", ")+", ?",
+		return withScene(mkQuestion(typ, "找规律，问号处应该填几？", strings.Join(nums, ", ")+", ?",
 			numOptions(ans, []int{ans - d, ans + d, ans + 1}), strconv.Itoa(ans),
-			fmt.Sprintf("后一个数都比前一个数大 %d", d))
+			fmt.Sprintf("后一个数都比前一个数大 %d", d)),
+			Scene{Kind: "pattern", Glyphs: nums})
 
 	// ---------------- 幼儿园：数一数（默认）
 	default:
 		n := 3 + rand.Intn(7) // 3..9
-		return mkQuestion("count", "数一数，图里有几个？", rep(e, n),
+		return withScene(mkQuestion("count", "数一数，图里有几个？", rep(e, n),
 			numOptions(n, []int{n - 1, n + 1, n + 2}), strconv.Itoa(n),
-			"用小手指着，一个一个地数")
+			"用小手指着，一个一个地数"),
+			Scene{Kind: "count", A: n, Glyph: e})
 	}
 }
 
@@ -2205,7 +2271,7 @@ func publicQuestions(qs []Question) []map[string]interface{} {
 	for _, q := range qs {
 		out = append(out, map[string]interface{}{
 			"id": q.ID, "type": q.Type, "label": q.Label, "prompt": q.Prompt,
-			"visual": q.Visual, "options": q.Options, "hint": q.Hint,
+			"visual": q.Visual, "scene": q.Scene, "options": q.Options, "hint": q.Hint,
 		})
 	}
 	return out
@@ -2503,6 +2569,52 @@ func truncRunes(s string, n int) string {
 	return string(r[:n])
 }
 
+// normScene 洗一遍题目动画：kind 不认识就丢掉（孩子端会退回纯文字），
+// 数字/图形都夹到合理范围，防止题库塞一段怪东西进来。
+func normScene(s *Scene) *Scene {
+	if s == nil {
+		return nil
+	}
+	s.Kind = strings.ToLower(strings.TrimSpace(s.Kind))
+	switch s.Kind {
+	case "sum", "count", "groups", "split", "shapes", "pattern", "compare", "icon":
+	default:
+		return nil
+	}
+	s.Op = strings.TrimSpace(s.Op)
+	if s.Op != "+" && s.Op != "-" && s.Op != "×" && s.Op != "x" {
+		s.Op = ""
+	}
+	clip := func(v, lo, hi int) int {
+		if v < lo {
+			return lo
+		}
+		if v > hi {
+			return hi
+		}
+		return v
+	}
+	s.A = clip(s.A, 0, 24)
+	s.B = clip(s.B, 0, 24)
+	s.Per = clip(s.Per, 0, 12)
+	s.Groups = clip(s.Groups, 0, 8)
+	s.Glyph = truncRunes(strings.TrimSpace(s.Glyph), 8)
+	s.Glyph2 = truncRunes(strings.TrimSpace(s.Glyph2), 8)
+	s.Caption = truncRunes(strings.TrimSpace(s.Caption), 40)
+	if len(s.Glyphs) > 12 {
+		s.Glyphs = s.Glyphs[:12]
+	}
+	gs := make([]string, 0, len(s.Glyphs))
+	for _, g := range s.Glyphs {
+		g = truncRunes(strings.TrimSpace(g), 8)
+		if g != "" {
+			gs = append(gs, g)
+		}
+	}
+	s.Glyphs = gs
+	return s
+}
+
 // normalizeBank 洗一遍服务器给的题：缺字段、答案不在选项里的直接丢掉，
 // 宁可少几道题，也不能出现「怎么选都是错」的题。
 func normalizeBank(qs []Question) []Question {
@@ -2512,6 +2624,7 @@ func normalizeBank(qs []Question) []Question {
 		q.Prompt = truncRunes(strings.TrimSpace(q.Prompt), 120)
 		q.Visual = truncRunes(strings.TrimSpace(q.Visual), 4000)
 		q.Hint = truncRunes(strings.TrimSpace(q.Hint), 80)
+		q.Scene = normScene(q.Scene)
 		if q.Prompt == "" {
 			continue
 		}
