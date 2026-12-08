@@ -987,3 +987,94 @@ func TestPublicQuestionsCarryScene(t *testing.T) {
 		t.Fatalf("下发数据里没有 scene：%#v", pub[0]["scene"])
 	}
 }
+
+// 答错必须记账：家长端「错题」页要能看到选了啥、正确答案是啥
+func TestMistakesRecordedAndListed(t *testing.T) {
+	a := newTestApp(t)
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+
+	qs := genBank("k", []string{"add", "count"}, 2)
+	b, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "minutes": 30, "questions": qs})
+	if res, _ := doJSON(t, srv, "POST", "/api/push", string(b), ""); res.StatusCode != 200 {
+		t.Fatalf("推送失败: %d", res.StatusCode)
+	}
+	if res, _ := doJSON(t, srv, "POST", "/api/device/AA:BB:CC:DD:EE:01/lock", "{}", ""); res.StatusCode != 200 {
+		t.Fatalf("锁定失败: %d", res.StatusCode)
+	}
+
+	q := qs[0]
+	wrong := q.Options[0]
+	if wrong == q.Answer {
+		wrong = q.Options[1]
+	}
+	cb, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "id": q.ID, "choice": wrong})
+	if _, chk := doJSON(t, srv, "POST", "/api/quiz/check", string(cb), ""); chk["ok"] != false {
+		t.Fatalf("错误答案应判错: %v", chk)
+	}
+
+	d := a.state.Devices["AA:BB:CC:DD:EE:01"]
+	if d.WrongTotal != 1 {
+		t.Fatalf("答错计数应为 1，实际 %d", d.WrongTotal)
+	}
+	if len(d.Mistakes) != 1 {
+		t.Fatalf("应该有 1 条错题，实际 %d", len(d.Mistakes))
+	}
+	m := d.Mistakes[0]
+	if m.QID != q.ID || m.Choice != wrong || m.Answer != q.Answer || m.Prompt != q.Prompt || m.Device == "" {
+		t.Fatalf("错题字段不全: %+v", m)
+	}
+	if m.At.IsZero() {
+		t.Fatal("错题时间没记")
+	}
+
+	// 答对不该再记一条
+	cb, _ = json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "id": q.ID, "choice": q.Answer})
+	if _, chk := doJSON(t, srv, "POST", "/api/quiz/check", string(cb), ""); chk["ok"] != true {
+		t.Fatalf("正确答案应判对: %v", chk)
+	}
+	if len(d.Mistakes) != 1 || d.WrongTotal != 1 {
+		t.Fatalf("答对后不该新增错题: %d 条 / 计数 %d", len(d.Mistakes), d.WrongTotal)
+	}
+
+	// 家长端列表
+	_, out := doJSON(t, srv, "GET", "/api/mistakes", "", "")
+	if out["total"].(float64) != 1 {
+		t.Fatalf("错题总数应为 1: %v", out["total"])
+	}
+	items := out["items"].([]interface{})
+	if len(items) != 1 {
+		t.Fatalf("错题列表应为 1 条: %d", len(items))
+	}
+	it := items[0].(map[string]interface{})
+	if it["prompt"] != q.Prompt || it["choice"] != wrong || it["answer"] != q.Answer {
+		t.Fatalf("列表字段不对: %v", it)
+	}
+
+	// 清空
+	if _, clr := doJSON(t, srv, "POST", "/api/mistakes", "{}", ""); clr["ok"] != true {
+		t.Fatalf("清空失败: %v", clr)
+	}
+	_, out = doJSON(t, srv, "GET", "/api/mistakes", "", "")
+	if out["total"].(float64) != 0 || len(out["items"].([]interface{})) != 0 {
+		t.Fatalf("清空后应为空: %v", out)
+	}
+	if d.WrongTotal != 0 {
+		t.Fatalf("清空后计数也应归零: %d", d.WrongTotal)
+	}
+}
+
+// 错题上限 60 条，不能把 state.json 撑爆
+func TestMistakesCapped(t *testing.T) {
+	var list []Mistake
+	for i := 0; i < 100; i++ {
+		list = appendMistakes(list, Mistake{QID: "q", Choice: "1", At: time.Now()})
+	}
+	if len(list) != maxMistakes {
+		t.Fatalf("错题上限应为 %d，实际 %d", maxMistakes, len(list))
+	}
+	merged := mergeMistakes([]Mistake{{QID: "a", Choice: "1"}}, []Mistake{{QID: "b", Choice: "2"}})
+	if len(merged) != 2 {
+		t.Fatalf("归并后应有 2 条: %d", len(merged))
+	}
+}

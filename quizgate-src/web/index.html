@@ -28,6 +28,10 @@
         <svg viewBox="0 0 24 24"><path d="M12 3 2 8l10 5 10-5-10-5Zm-7 9.2V17l7 3.5 7-3.5v-4.8l-7 3.5-7-3.5Z"/></svg>
         <span>题库</span>
       </a>
+      <a class="nav-item" data-view="mistakes">
+        <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm1 15h-2v-2h2v2Zm0-4h-2V7h2v6Z"/></svg>
+        <span>错题</span>
+      </a>
       <a class="nav-item" data-view="logs">
         <svg viewBox="0 0 24 24"><path d="M6 2h9l5 5v15H6V2Zm8 1.5V8h4.5L14 3.5ZM8 12h8v2H8v-2Zm0 4h8v2H8v-2Z"/></svg>
         <span>记录</span>
@@ -169,6 +173,19 @@
         </div>
         <div class="img-admin" id="img-admin"></div>
       </div>
+    </section>
+
+    <!-- 错题 -->
+    <section class="view" id="view-mistakes" hidden>
+      <div class="section-head">
+        <h2>错题</h2>
+        <div class="head-tools">
+          <span class="muted small" id="mistake-total">共 0 条</span>
+          <button class="btn ghost small" id="mistake-clear">清空</button>
+        </div>
+      </div>
+      <p class="muted small" style="margin:-4px 0 14px">孩子每次点错都会记在这里：选了哪个、正确答案是什么。看完可以按题型去题库里多练几道。</p>
+      <div class="mistake-list" id="mistake-list"></div>
     </section>
 
     <!-- 记录 -->

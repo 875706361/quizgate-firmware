@@ -77,6 +77,7 @@ function avatarFor(host = "") {
 const VIEW_META = {
   overview: ["总览", "刷手机可以，但每过一段时间要做几道小题目"],
   bank: ["题库", "幼儿园 / 小学两种难度，选过就会记住"],
+  mistakes: ["错题", "孩子点错过的题：选了什么、正确答案是什么"],
   logs: ["记录", "每一次断网、答题、解锁都会留痕"],
   runtime: ["运行日志", "nft 下发、设备发现、锁定与答题的技术流水"],
   settings: ["设置", "全局开关、识别接口和每日重置"],
@@ -91,6 +92,7 @@ function switchView(v) {
   $("#page-sub").textContent = s;
   if (v === "bank" && !state.pool.length) loadBank();
   if (v === "settings") { fillSettings(); renderEnv(); }
+  if (v === "mistakes") loadMistakes();
   if (v === "runtime") { loadRuntime(); startRtTimer(); } else stopRtTimer();
 }
 
@@ -360,6 +362,72 @@ function renderLogs() {
     const t = `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
     return `<div class="log ${esc(l.kind)}"><span class="time">${t}</span><span class="mark"></span><span class="txt">${esc(l.text)}</span></div>`;
   }).join("");
+}
+
+/* ---------------- 错题 ---------------- */
+const fmtStamp = iso => {
+  const d = new Date(iso);
+  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+};
+
+// 错题预览：照片直接显示；纯文字图形按文本；只有动画的题用一行算式概括
+// （动画在这么窄的右侧栏里会被挤成一团，不如给出题面本身）
+function sceneEq(s) {
+  if (!s) return "";
+  const g = (s.glyph || "●");
+  const n = v => (v === undefined || v === null ? "?" : v);
+  switch (s.kind) {
+    case "sum": return `${n(s.a)} ${s.op || "+"} ${n(s.b)} = ?`;
+    case "count": return `${n(s.a)} 个 ${g}`;
+    case "groups": return `${n(s.groups)} 组 × 每组 ${n(s.per)} 个`;
+    case "split": return `${n(s.a)} 个 ÷ ${n(s.groups)} 份`;
+    case "compare": return `左 ${n(s.a)} / 右 ${n(s.b)}`;
+    case "pattern": return `${(s.glyphs || []).join("")} ?`;
+    case "shapes": return (s.glyphs || []).join(" ");
+    case "icon": return s.caption || g;
+    default: return s.caption || "";
+  }
+}
+
+function mistakeVis(m) {
+  if (m.visual && isImgVis(m.visual)) return `<img class="vis-img" src="${esc(m.visual)}" alt="" loading="lazy" onerror="this.style.display='none'">`;
+  if (m.visual) return `<div class="vis">${esc(m.visual)}</div>`;
+  const eq = sceneEq(m.scene);
+  if (eq) return `<div class="mk-eq">${esc(eq)}</div>`;
+  return "";
+}
+
+function renderMistakes(data) {
+  const list = $("#mistake-list");
+  const items = (data && data.items) || [];
+  $("#mistake-total").textContent = `共 ${(data && data.total) || 0} 条`;
+  if (!items.length) {
+    list.innerHTML = `<div class="tip-card"><div class="tip-emoji">🎯</div><div><strong>还没有错题</strong><p>孩子答题时点错了才会记在这里。每道错题都会保留题目、他选的答案和正确答案。</p></div></div>`;
+    return;
+  }
+  list.innerHTML = items.map(m => `
+    <div class="mistake-card">
+      <div class="mk-main">
+        <div class="mk-head">
+          <span class="tag">${typeEmoji(m.type)} ${esc(typeLabel(m.type))}</span>
+          <span class="muted small">${esc(m.device || "")} · ${fmtStamp(m.at)}</span>
+        </div>
+        <p class="mk-q">${esc(m.prompt || "")}</p>
+        <div class="mk-ans">
+          <span class="mk-bad">孩子选了 ${esc(m.choice || "—")}</span>
+          <span class="mk-good">正确 ${esc(m.answer || "—")}</span>
+        </div>
+      </div>
+      <div class="mk-vis">${mistakeVis(m)}</div>
+    </div>`).join("");
+}
+
+async function loadMistakes() {
+  try {
+    renderMistakes(await api("/api/mistakes"));
+  } catch (e) {
+    $("#mistake-list").innerHTML = `<div class="log"><span class="time">—</span><span class="mark"></span><span class="txt">读取错题失败：${esc(e.message)}</span></div>`;
+  }
 }
 
 /* ---------------- 题库 ---------------- */
@@ -740,6 +808,11 @@ function stopRtTimer() {
 /* ---------------- 事件绑定 ---------------- */
 function bind() {
   $$(".nav-item").forEach(n => n.addEventListener("click", e => { e.preventDefault(); switchView(n.dataset.view); }));
+  $("#mistake-clear").addEventListener("click", async () => {
+    if (!confirm("清空全部错题记录？（不影响已通过的答题）")) return;
+    try { await api("/api/mistakes", { method: "POST", body: "{}" }); loadMistakes(); refresh(); toast("错题已清空"); }
+    catch (e) { toast("清空失败：" + e.message); }
+  });
   $("#drawer-close").addEventListener("click", closeDrawer);
   $("#drawer-cancel").addEventListener("click", closeDrawer);
   $("#backdrop").addEventListener("click", closeDrawer);

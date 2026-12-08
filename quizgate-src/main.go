@@ -29,7 +29,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.14"
+var appVersion = "1.5.15"
 
 const nftTable = "quizgate"
 
@@ -72,6 +72,20 @@ type Policy struct {
 	PushedAt  time.Time  `json:"pushedAt"`
 }
 
+// Mistake 一次答错的记录（家长端「错题」页用）：孩子选了什么、正确答案是什么
+type Mistake struct {
+	At     time.Time `json:"at"`
+	Device string    `json:"device"`
+	QID    string    `json:"id"`
+	Type   string    `json:"type"`
+	Label  string    `json:"label"`
+	Prompt string    `json:"prompt"`
+	Visual string    `json:"visual,omitempty"`
+	Scene  *Scene    `json:"scene,omitempty"`
+	Choice string    `json:"choice"`
+	Answer string    `json:"answer"`
+}
+
 type Device struct {
 	MAC         string     `json:"mac"`
 	IP          string     `json:"ip"`
@@ -97,6 +111,7 @@ type Device struct {
 	MergedInto  string     `json:"mergedInto,omitempty"`  // 被并入哪台设备（历史 MAC 又出现时并回去）
 	Addrs       []string   `json:"-"`                     // 当前邻居表里的全部 IP（v4+v6）
 	BlockAddrs  []string   `json:"blockAddrs,omitempty"`  // 断网时下发的 IP，放行时按它清理
+	Mistakes    []Mistake  `json:"mistakes,omitempty"`    // 最近答错的题（最多 60 条）
 }
 
 type LogEntry struct {
@@ -1699,6 +1714,7 @@ func (a *App) absorbDevice(keep, o *Device) {
 			keep.Passed = o.Passed
 			keep.Correct = o.Correct
 			keep.WrongTotal = o.WrongTotal
+			keep.Mistakes = mergeMistakes(keep.Mistakes, o.Mistakes)
 			keep.Attempts = o.Attempts
 			keep.Probation = o.Probation
 			keep.AutoAdopted = o.AutoAdopted
@@ -2340,12 +2356,80 @@ func (a *App) handleCheck(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, q := range quizQuestions(d) {
 		if q.ID == req.ID {
-			ok := req.Choice == q.Answer
-			writeJSON(w, 200, map[string]interface{}{"ok": ok})
+			if req.Choice == q.Answer {
+				writeJSON(w, 200, map[string]interface{}{"ok": true})
+				return
+			}
+			// 答错当场记账：家长端「错题」页要能看到孩子选了什么、正确答案是什么
+			d.WrongTotal++
+			d.Mistakes = appendMistakes(d.Mistakes, Mistake{
+				At: time.Now(), Device: a.name(d), QID: q.ID, Type: q.Type, Label: q.Label,
+				Prompt: q.Prompt, Visual: q.Visual, Scene: q.Scene,
+				Choice: req.Choice, Answer: q.Answer,
+			})
+			a.addLog("fail", fmt.Sprintf("%s 答错「%s」：选了 %s，正确是 %s", a.name(d), truncRunes(q.Prompt, 22), req.Choice, q.Answer))
+			a.logf("warn", "%s 答错一题（%s）选 %s / 正解 %s", a.name(d), q.ID, req.Choice, q.Answer)
+			_ = a.save()
+			writeJSON(w, 200, map[string]interface{}{"ok": false})
 			return
 		}
 	}
 	writeJSON(w, 404, map[string]string{"error": "题目不存在"})
+}
+
+const maxMistakes = 60
+
+// appendMistakes 追加一条并只留最近 maxMistakes 条
+func appendMistakes(list []Mistake, m Mistake) []Mistake {
+	list = append(list, m)
+	if len(list) > maxMistakes {
+		list = list[len(list)-maxMistakes:]
+	}
+	return list
+}
+
+// mergeMistakes 合并两台记录（随机 MAC 归并时用），按时间排序去重
+func mergeMistakes(a, b []Mistake) []Mistake {
+	seen := map[string]bool{}
+	out := make([]Mistake, 0, len(a)+len(b))
+	for _, m := range append(append([]Mistake{}, a...), b...) {
+		k := m.QID + "|" + m.Choice + "|" + m.At.Format(time.RFC3339Nano)
+		if seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].At.Before(out[j].At) })
+	if len(out) > maxMistakes {
+		out = out[len(out)-maxMistakes:]
+	}
+	return out
+}
+
+// handleMistakes 家长端「错题」：GET 列出（新的在前），POST 清空
+func (a *App) handleMistakes(w http.ResponseWriter, r *http.Request) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if r.Method == http.MethodPost {
+		for _, d := range a.state.Devices {
+			d.Mistakes = nil
+			d.WrongTotal = 0
+		}
+		_ = a.save()
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
+		return
+	}
+	all := []Mistake{}
+	for _, d := range a.state.Devices {
+		all = append(all, d.Mistakes...)
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].At.After(all[j].At) })
+	total := len(all)
+	if len(all) > 100 {
+		all = all[:100]
+	}
+	writeJSON(w, 200, map[string]interface{}{"total": total, "items": all})
 }
 
 func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
@@ -2377,6 +2461,20 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	if correct != len(qs) {
 		d.Attempts++
 		d.WrongTotal += len(qs) - correct
+		for _, q := range qs {
+			choice, ok := req.Answers[q.ID]
+			if ok && choice == q.Answer {
+				continue
+			}
+			if choice == "" {
+				choice = "（没答）"
+			}
+			d.Mistakes = appendMistakes(d.Mistakes, Mistake{
+				At: time.Now(), Device: a.name(d), QID: q.ID, Type: q.Type, Label: q.Label,
+				Prompt: q.Prompt, Visual: q.Visual, Scene: q.Scene,
+				Choice: choice, Answer: q.Answer,
+			})
+		}
 		a.addLog("fail", fmt.Sprintf("%s 答对 %d/%d 题，继续作答", a.name(d), correct, len(qs)))
 		a.logf("warn", "%s 答错 %d 题（答对 %d/%d），仍锁定", a.name(d), len(qs)-correct, correct, len(qs))
 		_ = a.save()
@@ -2524,6 +2622,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/api/quiz", a.handleQuiz)
 	mux.HandleFunc("/api/quiz/submit", a.handleSubmit)
 	mux.HandleFunc("/api/quiz/check", a.handleCheck)
+	mux.HandleFunc("/api/mistakes", a.handleMistakes)
 	mux.HandleFunc("/portal", a.handlePortal)
 	mux.HandleFunc("/img/", a.handleImg)
 	mux.HandleFunc("/api/img", a.handleImgUpload)
