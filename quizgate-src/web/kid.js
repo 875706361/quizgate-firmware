@@ -122,6 +122,7 @@ function drawQuestion() {
     <div class="qtag">第 ${idx + 1} / ${total} 题 · ${esc(q.label || "")}</div>
     ${visBlock(q)}
     <p class="prompt">${esc(q.prompt)}</p>
+    ${quiz.speak === false ? "" : `<button class="say-btn" id="say-btn" type="button">🔊 听题目</button>`}
     <div class="opts cols-${q.options.length === 4 ? 2 : q.options.length === 3 ? 3 : 2}" id="opts">
       ${q.options.map(o => `<button class="opt" data-v="${esc(o)}">${esc(o)}</button>`).join("")}
     </div>
@@ -131,6 +132,8 @@ function drawQuestion() {
   document.querySelectorAll("#opts .opt").forEach(btn => {
     btn.addEventListener("click", () => pick(btn, q));
   });
+  const sayBtn = $("#say-btn");
+  if (sayBtn) sayBtn.addEventListener("click", () => S.again(q.prompt));
   curPrompt = q.prompt;
   lastAct = Date.now();
   S.say(q.prompt);

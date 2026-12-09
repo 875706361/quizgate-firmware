@@ -134,6 +134,7 @@ input{font:inherit}
 .chip-status.running{background:var(--mint-soft);color:#0e9f6e}
 .chip-status.locked{background:var(--rose-soft);color:#e11d48}
 .chip-status.free{background:#f2f4fa;color:#667085}
+.chip-status.unlock{background:#eef2ff;color:#4338ca}
 .chip-status.offline{background:#f2f4fa;color:#98a2b3}
 
 .device-body{display:flex;align-items:center;gap:20px}

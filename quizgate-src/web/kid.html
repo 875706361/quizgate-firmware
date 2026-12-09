@@ -60,7 +60,12 @@
   #toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);background:rgba(30,27,75,.94);color:#fff;
     font-size:15px;padding:11px 20px;border-radius:999px;opacity:0;pointer-events:none;transition:.28s;z-index:99}
   #toast.on{opacity:1;transform:translate(-50%,0)}
-  .prompt{font-size:21px;font-weight:700;line-height:1.45;margin:0 0 18px;letter-spacing:-.2px}
+  .prompt{font-size:21px;font-weight:700;line-height:1.45;margin:0 0 8px;letter-spacing:-.2px}
+  /* 手机浏览器不允许「页面自动出声」，留一个按钮让孩子自己点一下听题 */
+  .say-btn{display:block;margin:0 auto 14px;padding:9px 18px;font-size:15px;font-weight:700;color:#4338ca;
+    background:#eef2ff;border:1px solid #c7d2fe;border-radius:999px;cursor:pointer}
+  .say-btn:active{transform:scale(.96)}
+  .say-btn:empty{display:none}
 
   .opts{display:grid;gap:11px}
   .opts.cols-2{grid-template-columns:1fr 1fr}

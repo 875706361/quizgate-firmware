@@ -30,7 +30,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.19"
+var appVersion = "1.5.20"
 
 const nftTable = "quizgate"
 
@@ -1480,15 +1480,20 @@ func (a *App) tick() {
 		if !a.cfg.Enabled {
 			continue
 		}
-		// 家长临时解锁
-		if !d.UnlockUntil.IsZero() && now.Before(d.UnlockUntil) {
-			if d.Blocked {
-				d.Blocked = false
-				a.applyBlock(d, false)
+		// 家长临时放行：这段时间「照常计时」，只是到点不断网。
+		// 以前这里直接 continue，放行期间面板的已用时间一直不涨，
+		// 家长看到的就是「临时解锁后不计时了」，而且放行结束也不恢复管控。
+		unlocked := false
+		if !d.UnlockUntil.IsZero() {
+			if now.Before(d.UnlockUntil) {
+				unlocked = true
+				if d.Blocked {
+					d.Blocked = false
+					a.applyBlock(d, false)
+				}
+			} else {
+				d.UnlockUntil = time.Time{}
 			}
-			continue
-		} else if !d.UnlockUntil.IsZero() && !now.Before(d.UnlockUntil) {
-			d.UnlockUntil = time.Time{}
 		}
 		if d.Blocked {
 			// 手机重连换了 IP：按 MAC 继续封，同时补上新 IP
@@ -1514,6 +1519,9 @@ func (a *App) tick() {
 		}
 		if d.UsedSec >= d.Policy.Minutes*60 {
 			d.UsedSec = d.Policy.Minutes * 60
+			if unlocked {
+				continue // 放行中：用量记满，但不打断孩子
+			}
 			d.Blocked = true
 			d.QuizPending = true
 			a.applyBlock(d, true)
@@ -1952,6 +1960,9 @@ func (a *App) view(d *Device) deviceView {
 	switch {
 	case d.Ignored:
 		v.Status, v.StatusText = "free", "不管控"
+	case !d.UnlockUntil.IsZero() && time.Now().Before(d.UnlockUntil):
+		left := int(time.Until(d.UnlockUntil).Minutes()) + 1
+		v.Status, v.StatusText = "unlock", fmt.Sprintf("临时放行 · 剩 %d 分钟", left)
 	case d.Blocked:
 		v.Status, v.StatusText = "locked", "已断网 · 待答题"
 	case !v.Connected:
@@ -2166,8 +2177,8 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		}
 		d.Blocked = false
 		d.QuizPending = false
-		d.UsedSec = 0
-		d.LastBytes = 0
+		// 不清零已用时长：临时放行就是「多给 m 分钟」，这段时间照常计时，
+		// 到点后按真实用量继续判断，否则每次放行等于白送一整轮额度。
 		d.UnlockUntil = time.Now().Add(time.Duration(m) * time.Minute)
 		a.applyBlock(d, false)
 		a.addLog("unlock", fmt.Sprintf("家长临时放行 %s %d 分钟", a.name(d), m))

@@ -319,6 +319,44 @@ func TestCaptivePortalProbe(t *testing.T) {
 	}
 }
 
+func TestTempUnlockStillCountsTime(t *testing.T) {
+	// 临时放行不能变成「不计时」：放行期间照常累计用量，到点后按真实用量继续判断
+	a := newTestApp(t)
+	d := &Device{MAC: "AA:BB:CC:DD:EE:01", Host: "测试平板", IP: "192.168.1.9",
+		LastSeen: time.Now(),
+		Policy:   &Policy{Minutes: 30, Level: "k", Random: true, RandCount: 3}}
+	a.state.Devices[d.MAC] = d
+	d.Blocked = true
+	a.demo, a.static = true, false // demo 下每个 tick 都算在用
+
+	// 家长临时放行 10 分钟
+	a.tick()
+	d.UnlockUntil = time.Now().Add(10 * time.Minute)
+	before := d.UsedSec
+	a.tick()
+	a.tick()
+	if d.UsedSec <= before {
+		t.Fatalf("临时放行期间应在计时: %d -> %d", before, d.UsedSec)
+	}
+	if d.Blocked {
+		t.Fatal("临时放行期间不该断网")
+	}
+	if got := a.view(d); got.Status != "unlock" {
+		t.Fatalf("面板应显示临时放行状态, 实际 %q / %q", got.Status, got.StatusText)
+	}
+
+	// 放行到点：应清掉放行标记并恢复正常判断
+	d.UnlockUntil = time.Now().Add(-time.Second)
+	used := d.UsedSec
+	a.tick()
+	if !d.UnlockUntil.IsZero() {
+		t.Fatal("放行到期后应清空 UnlockUntil")
+	}
+	if d.UsedSec <= used {
+		t.Fatalf("放行到期后应继续计时: %d -> %d", used, d.UsedSec)
+	}
+}
+
 func TestConfigSwitch(t *testing.T) {
 	a := newTestApp(t)
 	srv := httptest.NewServer(a.routes())
@@ -1225,6 +1263,14 @@ func TestSoundSettingsReachKidPage(t *testing.T) {
 	kd, _ := webFiles.ReadFile("web/kid.js")
 	if !strings.Contains(string(kd), "startIdleSpeak") || !strings.Contains(string(kd), "speakEvery") {
 		t.Fatal("kid.js 缺少发呆重念逻辑")
+	}
+	// 手机浏览器不允许页面自动出声：必须有「听题目」按钮，等孩子碰一下
+	if !strings.Contains(string(kd), "say-btn") {
+		t.Fatal("kid.js 缺少「听题目」按钮")
+	}
+	sd, _ := webFiles.ReadFile("web/sound.js")
+	if !strings.Contains(string(sd), "gestured") || !strings.Contains(string(sd), "userActivation") {
+		t.Fatal("sound.js 必须先等用户手势再出声，否则手机上一句都不念")
 	}
 
 	// 两个页面都要引到 sound.js，嵌入资源里也得真有这个文件

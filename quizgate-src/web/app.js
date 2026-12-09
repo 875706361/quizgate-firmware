@@ -904,6 +904,7 @@ function bind() {
     $("#try-sound").addEventListener("click", () => {
       const on = $("#set-sound").checked;
       QGSound.set({ sound: on });
+      if (QGSound.unlock) QGSound.unlock();
       if (!on) { toast("提示音已关，孩子端也不会响"); return; }
       QGSound.right();
       setTimeout(() => QGSound.done(), 380);
@@ -912,7 +913,7 @@ function bind() {
       const on = $("#set-speak").checked;
       QGSound.set({ sound: false, speak: on });
       if (!on) { toast("语音读题已关"); return; }
-      QGSound.say("树上有三只小鸟，又飞来两只，一共几只？");
+      QGSound.again("树上有三只小鸟，又飞来两只，一共几只？");
       setTimeout(() => QGSound.set({ sound: true }), 100);
     });
   }
