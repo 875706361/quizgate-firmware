@@ -26,11 +26,24 @@
       case "sum": {
         const a = clamp(s.a, 1, 20), b = clamp(s.b, 1, 20), o = s.op || "+";
         dense = a + b > 14;
+        // 个数多时按 3~4 列排版成方阵，别出现 7+2 这种歪歪扭扭的两行
+        const grpN = (inner, n) => {
+          const cols = n <= 5 ? n : n <= 9 ? 3 : 4;
+          return `<span class="scn-grp${n > 5 ? " grid" : ""}" style="--cols:${cols}">${inner}</span>`;
+        };
+        const grp = inner => grpN(inner, a + b);
+        // 个数多的时候横排会挤成两行、符号位置乱掉，改成竖式：
+        //    [9 个]     [15 个]
+        //      +          −6
+        //    [9 个]       =
+        //      =          ?
+        const many = a + b > 10;
         if (o === "-" || o === "−") {
-          // 前 a-b 个留着，后面 b 个一个个「拿走」
-          body = `<div class="scn-line">${items(g, a - b, 0)}` +
-            items(g, b, (a - b) * 70, " gone") +
-            `${op("−")}${op(String(b))}${op("=")}${q()}</div>`;
+          const kept = grpN(items(g, a - b, 0) + items(g, b, (a - b) * 70, " gone"), a);
+          body = many
+            ? `<div class="scn-rows"><div class="scn-line">${kept}</div>` +
+              `<div class="scn-line down">${op("−")}${op(String(b))}${op("=")}${q()}</div></div>`
+            : `<div class="scn-line">${kept}${op("−")}${op(String(b))}${op("=")}${q()}</div>`;
         } else if (o === "×" || o === "x") {
           dense = a * b > 24;
           let boxes = "";
@@ -40,7 +53,11 @@
           body = `<div class="scn-grid">${boxes}</div><div class="scn-line down">${op("×")}${op(String(b))}${op("=")}${q()}</div>`;
         } else {
           const g2 = (s.glyph2 || g).slice(0, 4);
-          body = `<div class="scn-line">${items(g, a, 0)}${op("+")}${items(g2, b, a * 70)}${op("=")}${q()}</div>`;
+          const l = grpN(items(g, a, 0), a), r = grpN(items(g2, b, a * 70), b);
+          body = many
+            ? `<div class="scn-rows"><div class="scn-line">${l}${op("+")}${r}</div>` +
+              `<div class="scn-line down">${op("=")}${q()}</div></div>`
+            : `<div class="scn-line">${l}${op("+")}${r}${op("=")}${q()}</div>`;
         }
         break;
       }
@@ -57,6 +74,13 @@
       case "groups": {
         const per = clamp(s.per || s.a, 1, 12), groups = clamp(s.groups || s.b, 1, 8);
         dense = per * groups > 24;
+        if (per * groups > 24) {
+          // 元素太多会把卡片顶到屏幕外：只画一个代表 + 文字说明，算式照旧
+          body = `<div class="scn-hero"><span class="scn-big">${esc(g)}</span></div>` +
+            `<div class="scn-cap">${esc(s.caption || ("每份 " + per + " 个，共 " + groups + " 份"))}</div>` +
+            `<div class="scn-line down">${op("×")}${op(String(groups))}${op("=")}${q()}</div>`;
+          break;
+        }
         let boxes = "";
         for (let i = 0; i < groups; i++) {
           boxes += `<span class="scn-box" style="--d:${i * 170}ms">${items(g, per, 0)}</span>`;
@@ -66,12 +90,16 @@
       }
       case "split": {
         const total = clamp(s.a, 2, 24), parts = clamp(s.b, 2, 8);
-        dense = total > 14;
+        dense = total > 12;
         let boxes = "";
         for (let i = 0; i < parts; i++) {
           boxes += `<span class="scn-box empty" style="--d:${i * 170}ms">${q()}</span>`;
         }
-        body = `<div class="scn-line">${items(g, total, 0)}</div>` +
+        // 数目大时不再把 36 个果子全画出来（会把选项挤出屏幕），只写总数 + 分几份
+        const head = total > 12
+          ? `<div class="scn-line"><span class="scn-num">${total} 个 ${esc(g)}</span></div>`
+          : `<div class="scn-line">${items(g, total, 0)}</div>`;
+        body = head +
           `<div class="scn-line down">${op("÷")}${op(String(parts))}${op("=")}${q()}</div>` +
           `<div class="scn-grid">${boxes}</div>`;
         break;
@@ -92,11 +120,15 @@
         break;
       }
       case "compare": {
+        // 左右两组一定要分开摆，并各自带「左 / 右」标签：
+        // 以前两组上下叠着放，孩子根本看不出哪组是左边
         const l = clamp(s.a, 1, 12), r = clamp(s.b, 1, 12);
-        dense = l + r > 14;
+        dense = l + r > 10;
         const g2 = (s.glyph2 || "🐟").slice(0, 4);
-        body = `<div class="scn-cmp"><div class="scn-line">${items(g, l, 0)}</div>` +
-          `<div class="scn-line">${items(g2, r, 200)}</div></div>`;
+        body = `<div class="scn-cmp">` +
+          `<div class="scn-side"><i class="scn-side-lbl">左边</i><div class="scn-line">${items(g, l, 0)}</div></div>` +
+          `<div class="scn-side"><i class="scn-side-lbl">右边</i><div class="scn-line">${items(g2, r, 200)}</div></div>` +
+          `</div>`;
         break;
       }
       case "icon":

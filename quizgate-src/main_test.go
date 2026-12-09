@@ -1158,6 +1158,24 @@ func TestUnanswerableQuestionNeverServed(t *testing.T) {
 	}
 }
 
+func TestSceneLayoutRules(t *testing.T) {
+	// 左右对比必须分开并带标签；数目大时要降级/方阵，别把选项挤出屏幕
+	sc, _ := webFiles.ReadFile("web/scene.js")
+	s := string(sc)
+	for _, want := range []string{"scn-side", "左边", "右边", "scn-grp", "scn-rows", "scn-num"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("scene.js 缺少布局要素 %q", want)
+		}
+	}
+	css, _ := webFiles.ReadFile("web/scene.css")
+	c := string(css)
+	for _, want := range []string{".scn-cmp{display:flex;flex-direction:row", ".scn-grp.grid", ".scn-rows"} {
+		if !strings.Contains(c, want) {
+			t.Fatalf("scene.css 缺少布局规则 %q", want)
+		}
+	}
+}
+
 func TestIDsNeverCollide(t *testing.T) {
 	seen := map[string]bool{}
 	for i := 0; i < 20000; i++ {
