@@ -14,10 +14,14 @@ import sys
 
 # 题干关键词 -> 动画主角 emoji（先匹配先得，长的放前面）
 GLYPHS = [
-    ("小鸟", "🐦"), ("鱼", "🐟"), ("橘子", "🍊"), ("苹果", "🍎"), ("糖", "🍬"),
-    ("鸡蛋", "🥚"), ("杯子", "🥛"), ("包子", "🥟"), ("文具盒", "✏️"), ("书", "📚"),
+    # 顺序 = 优先级，别把「出门」判成「门」这种低级错
+    ("小红帽", "👧"), ("小鸟", "🐦"), ("鱼", "🐟"), ("橘子", "🍊"), ("苹果", "🍎"), ("糖", "🍬"),
+    ("鸡蛋", "🥚"), ("杯子", "🥛"), ("包子", "🥟"), ("文具盒", "✏️"),
     ("同学", "🧒"), ("小朋友", "🧒"), ("男生", "🧒"), ("女生", "👧"), ("页", "📄"),
-    ("盘", "🍽️"), ("书本", "📕"), ("门", "🚪"),
+    ("盘", "🍽️"), ("书本", "📕"), ("书", "📚"), ("书架", "📚"), ("绘本", "📚"),
+    ("雨伞", "☂️"), ("下雨", "☂️"), ("雨衣", "🧥"), ("冬天", "🧥"),
+    ("过马路", "🚸"), ("走马路", "🚸"), ("斑马线", "🚸"),
+    ("门", "🚪"),
     # 生活题
     ("红灯", "🚦"), ("斑马线", "🚸"), ("饭前", "🧼"), ("洗手", "🧼"), ("牙刷", "🪥"),
     ("刷牙", "🪥"), ("雨伞", "☂️"), ("下雨", "☂️"), ("打雷", "⛈️"), ("水果", "🍎"),
@@ -28,6 +32,12 @@ GLYPHS = [
 ]
 
 DEFAULT_GLYPH = "🍎"
+
+# 形状题用文字选项时，按正确答案选实物图标
+WORD_GLYPH = {
+    "盘子": "🍽️", "书本": "📕", "门": "🚪", "皮球": "⚽", "钟表": "🕐",
+    "西瓜": "🍉", "轮子": "🛞", "窗户": "🪟", "桌子": "🪑", "鸡蛋": "🥚",
+}
 
 
 def glyph_for(prompt):
@@ -61,6 +71,12 @@ def scene_for(q):
         return {"kind": "icon", "glyph": g}
 
     if typ == "shape":
+        # 选项是「盘子/书本/门」这类词时，画抽象图形会把孩子带偏（图形和词对不上），
+        # 直接给出正确答案对应的实物图标当插图，等于「看图选词」
+        opts = q.get("options") or []
+        if opts and all(not any(ch in o for ch in "○△□★●■▲") for o in opts):
+            sg = WORD_GLYPH.get(q.get("answer", ""), "🧩")
+            return {"kind": "icon", "glyph": sg, "caption": "看看哪个是圆的"}
         return {"kind": "shapes", "glyphs": ["○", "△", "□", "★"]}
 
     if typ == "pattern":
@@ -81,7 +97,7 @@ def scene_for(q):
     if typ == "cmp2":
         vd = nums(q.get("visual") or "") or n
         if len(vd) >= 2:
-            return {"kind": "icon", "glyphs": [str(vd[0]), str(vd[1])], "caption": "比一比哪个数大"}
+            return {"kind": "icon", "glyphs": [str(vd[0]), str(vd[1])], "caption": "比一比哪个数%s" % ("小" if "小" in prompt else "大")}
         return {"kind": "icon", "glyph": "🔢"}
 
     if typ in ("add", "add20"):
@@ -126,7 +142,10 @@ def scene_for(q):
     if typ == "compare":
         vd = nums(q.get("visual") or "")
         if len(vd) >= 2:
-            return {"kind": "icon", "glyphs": [str(vd[0]), str(vd[1])], "caption": "比一比哪个多"}
+            cap = "比一比哪个多"
+            if "小" in prompt:
+                cap = "比一比哪个数小"
+            return {"kind": "icon", "glyphs": [str(vd[0]), str(vd[1])], "caption": cap}
         parts = [x for x in re.split(r"\s{2,}", (q.get("visual") or "").strip()) if x]
         if len(parts) >= 2:
             lc, lg = parts[0].count(parts[0][0]), parts[0][0]

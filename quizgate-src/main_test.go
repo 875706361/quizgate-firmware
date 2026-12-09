@@ -1079,6 +1079,58 @@ func TestMistakesCapped(t *testing.T) {
 	}
 }
 
+func TestUnanswerableQuestionNeverServed(t *testing.T) {
+	// 题库里混进「答案不在选项里」的坏题时，孩子怎么点都会被判错，
+	// 下发前必须踢掉并补新题，判定和交卷用同一份
+	a := newTestApp(t)
+	badQ := Question{ID: "bad1", Type: "add", Level: "k", Prompt: "1 加 1 等于几？",
+		Options: []string{"7", "8", "9"}, Answer: "2"}
+	goodQ := Question{ID: "good1", Type: "add", Level: "k", Prompt: "2 加 2 等于几？",
+		Options: []string{"4", "5", "6"}, Answer: "4"}
+	a.state.Devices["AA:BB:CC:DD:EE:01"] = &Device{MAC: "AA:BB:CC:DD:EE:01",
+		Policy: &Policy{Minutes: 30, Level: "k", Random: false, Questions: []Question{badQ, goodQ}}}
+
+	srv := httptest.NewServer(a.routes())
+	defer srv.Close()
+	doJSON(t, srv, "POST", "/api/device/AA:BB:CC:DD:EE:01/lock", "{}", "")
+	_, quiz := doJSON(t, srv, "GET", "/api/quiz?mac=AA:BB:CC:DD:EE:01", "", "")
+	list, _ := quiz["questions"].([]interface{})
+	if len(list) != 2 {
+		t.Fatalf("坏题被换掉后仍应有 2 题, 实际 %d", len(list))
+	}
+	for _, it := range list {
+		q := it.(map[string]interface{})
+		opts := q["options"].([]interface{})
+		if len(opts) < 2 {
+			t.Fatalf("选项太少: %v", q)
+		}
+		if q["id"] == "bad1" {
+			t.Fatal("答案不在选项里的坏题不该下发")
+		}
+	}
+	// 交卷要用换过之后的题，不能拿坏题卡住孩子
+	saved := a.state.Devices["AA:BB:CC:DD:EE:01"].Quiz
+	for _, q := range saved {
+		if q.ID == "bad1" {
+			t.Fatal("设备上存的题目也应同步剔除坏题")
+		}
+		if !answerable(q) {
+			t.Fatalf("设备上的题目必须可答对: %v", q)
+		}
+	}
+}
+
+func TestIDsNeverCollide(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 20000; i++ {
+		id := newID()
+		if seen[id] {
+			t.Fatalf("题目 ID 撞了: %s", id)
+		}
+		seen[id] = true
+	}
+}
+
 func TestSpeakEveryDefaultShortened(t *testing.T) {
 	// v8：老默认 12 秒对小孩太长，升级时自动缩到 5 秒；
 	// 但家长自己调过的秒数（比如 9 秒）必须原封不动。

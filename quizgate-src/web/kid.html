@@ -55,6 +55,11 @@
   .visual.big{font-size:76px;line-height:1.15;margin:6px 0 16px}
   .visual img.vimg{width:168px;height:auto;display:block;margin:0 auto;max-width:76%;border-radius:12px;box-shadow:0 2px 8px rgba(0,0,0,.14)}
   .visual.big img.vimg{width:180px;margin:2px auto 4px}
+  /* 动画是插图，题目里原来的数字/文字跟着显示一行，别让动画把信息吃掉 */
+  .visual-note{font-size:26px;line-height:1.3;letter-spacing:2px;text-align:center;color:#1e1b4b;margin:-4px 0 12px}
+  #toast{position:fixed;left:50%;bottom:28px;transform:translate(-50%,20px);background:rgba(30,27,75,.94);color:#fff;
+    font-size:15px;padding:11px 20px;border-radius:999px;opacity:0;pointer-events:none;transition:.28s;z-index:99}
+  #toast.on{opacity:1;transform:translate(-50%,0)}
   .prompt{font-size:21px;font-weight:700;line-height:1.45;margin:0 0 18px;letter-spacing:-.2px}
 
   .opts{display:grid;gap:11px}

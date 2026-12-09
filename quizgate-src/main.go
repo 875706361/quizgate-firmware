@@ -23,13 +23,14 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.18"
+var appVersion = "1.5.19"
 
 const nftTable = "quizgate"
 
@@ -291,8 +292,22 @@ func shuffleStrings(in []string) []string {
 	return out
 }
 
+// idSeq 保证同一次运行里生成的题目 ID 一定不重复。
+// 老实现只靠 nano%100000 + rand(999)，同一微秒内连着出题会撞 ID；
+// 一旦撞了，孩子点对的选项会被判成另一道题的答案，看着就像「答案全是错的」。
+var idSeq uint32
+
 func newID() string {
-	return fmt.Sprintf("q%d%03d", time.Now().UnixNano()%100000, rand.Intn(999))
+	n := atomic.AddUint32(&idSeq, 1)
+	return fmt.Sprintf("q%d_%d", time.Now().UnixNano(), n)
+}
+
+// answerable 题目必须有一个选项等于正确答案，否则孩子怎么点都是错的
+func answerable(q Question) bool {
+	if q.Answer == "" || len(q.Options) < 2 {
+		return false
+	}
+	return contains(q.Options, q.Answer)
 }
 
 func numOptions(answer int, pool []int) []string {
@@ -2362,6 +2377,17 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 	} else if preview {
 		qs = a.newQuizFor(d.Policy)
 	}
+	// 兜底：题库里混进「答案不在选项里」的坏题，孩子怎么点都错，绝不能下发
+	if bad := a.dropUnanswerable(&qs); bad > 0 {
+		a.logf("warn", "有 %d 道题的答案不在选项里，已换成新题", bad)
+		// 判定和交卷都要用换过之后的这一份，否则交卷时又拿坏题来比对，
+		// 孩子明明都答对了还是过不了
+		if d.Blocked || d.QuizPending {
+			d.Quiz = qs
+			d.QuizAt = time.Now()
+			_ = a.save()
+		}
+	}
 	writeJSON(w, 200, map[string]interface{}{
 		"state":     "locked",
 		"mac":       d.MAC,
@@ -2377,7 +2403,34 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// 单题判定：孩子点一下就能知道对错，但答案始终留在路由器上
+// dropUnanswerable 踢掉答不对的坏题，并用生成题补齐，避免孩子卡死
+func (a *App) dropUnanswerable(qs *[]Question) int {
+	list := *qs
+	kept := make([]Question, 0, len(list))
+	dropped := 0
+	for _, q := range list {
+		if answerable(q) {
+			kept = append(kept, q)
+			continue
+		}
+		dropped++
+	}
+	if dropped == 0 {
+		return 0
+	}
+	if len(kept) > 0 {
+		ref := kept[0]
+		for i := 0; i < dropped && i < 20; i++ {
+			if nq := genQuestionAt(ref.Level, ref.Type); answerable(nq) {
+				kept = append(kept, nq)
+			}
+		}
+	}
+	*qs = kept
+	return dropped
+}
+
+// handleCheck 单题判定：孩子点一下就能知道对错，但答案始终留在路由器上
 func (a *App) handleCheck(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		MAC    string `json:"mac"`

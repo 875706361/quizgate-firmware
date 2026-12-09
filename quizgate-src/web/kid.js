@@ -86,7 +86,16 @@ function visBlock(q) {
   }
   if (q.scene && window.QGScene) {
     const h = window.QGScene.render(q.scene);
-    if (h) return h;
+    // 动画只是插图，题干右边真正的数字/文字不能被它顶掉：
+    // icon 类动画（一张大图）看不懂数量时，把原文再显示一行
+    if (h) {
+      const plain = typeof q.visual === "string" && q.visual.trim() && !isImg(q.visual) ? q.visual.trim() : "";
+      const numeric = q.scene.glyphs && q.scene.glyphs.length;
+      if (plain && q.scene.kind === "icon" && !numeric) {
+        return h + `<div class="visual-note">${esc(plain)}</div>`;
+      }
+      return h;
+    }
   }
   if (q.visual) return `<div class="visual${big}">${esc(q.visual)}</div>`;
   return "";
@@ -160,6 +169,15 @@ function pick(btn, q) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ mac: params.get("mac") || quiz.mac || "", id: q.id, choice: val }),
   }).then(r => r.json()).then(res => {
+    // 题目在路由器上已经换了一批（家长重新出题/题库更新），这一页作废，
+    // 不能当成孩子答错——直接重新拉题，别冤枉人。
+    if (!res.ok && res.error) {
+      locked = false;
+      S.tap();
+      toast("题目换新了，正在重新加载…");
+      setTimeout(boot, 900);
+      return;
+    }
     if (res.ok) {
       S.right();
       btn.classList.add("right");
@@ -174,6 +192,18 @@ function pick(btn, q) {
       fail(btn);
     }
   }).catch(() => { locked = false; fail(btn); });
+}
+
+function toast(msg) {
+  let el = document.getElementById("toast");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "toast";
+    document.body.appendChild(el);
+  }
+  el.textContent = msg;
+  el.className = "on";
+  setTimeout(() => { el.className = ""; }, 2600);
 }
 
 function fail(btn) {
