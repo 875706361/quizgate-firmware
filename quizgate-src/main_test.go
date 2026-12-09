@@ -1272,6 +1272,13 @@ func TestSoundSettingsReachKidPage(t *testing.T) {
 	if !strings.Contains(string(sd), "gestured") || !strings.Contains(string(sd), "userActivation") {
 		t.Fatal("sound.js 必须先等用户手势再出声，否则手机上一句都不念")
 	}
+	// 进页面就念，而且题干念完要念选项
+	if !strings.Contains(string(sd), "请选择：") || !strings.Contains(string(kd), "S.ask(") {
+		t.Fatal("读题要念题干 + 选项（ask）")
+	}
+	if !strings.Contains(string(kd), "tap-hint") || !strings.Contains(string(sd), "onNeedTap") {
+		t.Fatal("自动播放被浏览器拦下时要有「点一下」提示")
+	}
 
 	// 两个页面都要引到 sound.js，嵌入资源里也得真有这个文件
 	for _, f := range []string{"web/kid.html", "web/index.html"} {

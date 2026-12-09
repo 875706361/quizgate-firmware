@@ -1,27 +1,32 @@
-/* 孩子端音效 + 读题
- * 音效全部用 WebAudio 现场合成（不加载任何音频文件），离线可用、零体积；
+/* 孩子端音效 + 读题（题干 + 选项）
+ *
+ * 音效全部用 WebAudio 现场合成（不加载任何音频文件），离线可用、零体积。
  * 读题用设备自带的中文语音（speechSynthesis），没装语音包就静默跳过。
  * 家长端设置里可以分别关掉「提示音」和「读题」。
  *
- * 手机浏览器的规矩：页面被系统「登录网络」窗口自动打开时没有用户手势，
- * 这时 AudioContext 是 suspended、speechSynthesis.speak() 会被静默吞掉
- * （既不报错也不出声）。所以这里必须等孩子第一次碰屏幕再出声，
- * 并把要念的那句先存起来，一次手势后补念。
+ * 打开答题页就直接念（题干 → 请选择：4、5、6），不等孩子点屏幕。
+ * 但手机浏览器普遍禁止「无手势自动出声」，这时 speak() 不报错也不出声，
+ * 所以念完第一句后回查 speechSynthesis.speaking：还是 false 就通过
+ * onNeedTap 回调让页面显示「点一下就开始读题」，孩子一碰屏幕立刻补念。
  */
 (function () {
   var ctx = null;
   var soundOn = true;
   var speakOn = true;
-  var gestured = false;   // 真正的用户手势（触摸/点击）发生过没有
-  var voiced = false;     // 语音引擎是否已被手势激活
-  var pending = "";       // 手势前就该念、但被浏览器拦下的句子
+  var gestured = false;   // 真实用户手势发生过没有
+  var voiced = false;     // 语音引擎是否已在手势里激活过
+  var queue = [];         // 待念的句子（题干 → 选项）
+  var pendingParts = [];  // 被浏览器拦下、等手势后从头补念的整题（题干 → 选项）
   var voice = null;
   var played = 0;         // 真正响过的音符数（排查「到底有没有声」用）
   var said = 0;           // 真正念过的句子数
   var waitStart = 0;      // 开始等语音包的时刻
-  var queueTimer = null;  // 等语音包的重试定时器（只允许一条，避免同一句念好几遍）
+  var queueTimer = null;  // 等语音包/补念的定时器（只允许一条，避免重复念）
   var spokenText = "";    // 刚念过的句子
   var spokenAt = 0;
+  var detectTimer = null;  // 自动播放探测定时器
+
+  var api = {};
 
   function AC() {
     if (ctx) return ctx;
@@ -47,18 +52,23 @@
         window.speechSynthesis.speak(u);
       } catch (e) {}
     }
-    if (pending) {
-      var t = pending;
-      pending = "";
-      speakNow(t);
+    // 手势一到：取消「被拦下」探测，把整题（题干 + 选项）从头补念一遍
+    if (detectTimer) { clearTimeout(detectTimer); detectTimer = null; }
+    if (pendingParts.length) {
+      queue = pendingParts.slice();
+      pendingParts = [];
+      if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
+      waitStart = 0;
+      playNext();
     }
+    if (api.onUnlock) { try { api.onUnlock(); } catch (e) {} }
   }
 
   function beep(freq, at, dur, type, vol, to) {
     if (!soundOn) return;
     var c = AC();
     if (!c) return;
-    if (c.state === "suspended" && gestured) { try { c.resume(); } catch (e) {} }
+    if (c.state === "suspended") { try { c.resume(); } catch (e) {} }
     played++;
     var t0 = c.currentTime + at;
     var o = c.createOscillator();
@@ -88,99 +98,149 @@
     return voice;
   }
 
-  // 真正发声。语音包还没加载好（刚开页面常见）时按 400ms 退避重试几次，
-  // 不然后面就永远没声了。
-  function speakNow(text, force) {
-    if (!speakOn || !text) return;
-    if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
-    if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
-    // 同一句刚念过就别再来一遍（手势解锁和 1 秒心跳可能同时触发）
-    if (!force && text === spokenText && Date.now() - spokenAt < 1500) return;
+  // 真正发声。语音包还没加载好（刚开页面常见）时按 400ms 退避重试，
+  // 最多等 2.5 秒，之后用系统默认嗓音硬念，不然后面就永远没声了。
+  function speakText(text, done) {
+    if (!speakOn || !text) { done && done(); return; }
     var sp = window.speechSynthesis;
+    if (!sp || !window.SpeechSynthesisUtterance) return;
     var v = zhVoice();
     if (!v) {
-      // 语音包刚打开页面时常常还没加载完，等最多 2.5 秒再硬念（用系统默认嗓音）
       if (!waitStart) waitStart = Date.now();
-      if (Date.now() - waitStart < 2500) {
-        queueTimer = setTimeout(function () { speakNow(text, force); }, 500);
+      if (Date.now() - waitStart < 1200) {
+        if (queueTimer) clearTimeout(queueTimer);
+        queueTimer = setTimeout(function () { speakText(text, done); }, 400);
         return;
       }
     } else {
       waitStart = 0;
     }
+    var ok = false;
     try {
-      sp.cancel();
+      if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
       var u = new SpeechSynthesisUtterance(String(text));
       u.lang = "zh-CN";
       u.rate = 0.92;
       u.pitch = 1.05;
       u.volume = 1;
       if (v) u.voice = v;
+      u.onend = function () { done && done(); };
+      u.onerror = function () { done && done(); };
       sp.speak(u);
-      spokenText = text;
-      spokenAt = Date.now();
       said++;
-    } catch (e) {}
+      spokenText = String(text);
+      spokenAt = Date.now();
+      ok = true;
+    } catch (e) { done && done(); return; }
+    // 自动播放探测：还没有手势时，1.2 秒后看引擎是不是真的在说话；
+    // 没在说 = 被浏览器拦了，通知页面提示孩子点一下。手势一来立刻取消探测。
+    if (ok && !gestured && !detectTimer) {
+      detectTimer = setTimeout(function () {
+        detectTimer = null;
+        if (gestured) return;
+        var s = window.speechSynthesis;
+        if (s && (s.speaking || s.pending)) {
+          // 真的念出来了：不用再等手势，别在孩子点选项时又插播一遍
+          pendingParts = [];
+          return;
+        }
+        queue.length = 0;
+        if (api.onNeedTap) { try { api.onNeedTap(); } catch (e) {} }
+      }, 800);
+    }
+  }
+
+  function playNext() {
+    if (!speakOn || !queue.length) return;
+    var text = queue.shift();
+    speakText(text, function () { playNext(); });
+  }
+
+  // 念一整道题：题干 →「请选择：4、5、6」
+  function ask(prompt, options) {
+    if (!speakOn) return;
+    if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
+    var parts = [];
+    if (prompt && String(prompt).trim()) parts.push(String(prompt).trim());
+    var opts = (options || []).map(function (o) { return String(o).trim(); })
+      .filter(function (o) { return o !== ""; });
+    if (opts.length) parts.push("请选择：" + opts.join("、"));
+    if (!parts.length) return;
+    queue = parts.slice();
+    pendingParts = parts.slice();
+    waitStart = 0;
+    if (queueTimer) { clearTimeout(queueTimer); queueTimer = null; }
+    playNext();
   }
 
   function say(text, force) {
     if (!speakOn || !text) return;
     if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) return;
     text = String(text);
-    if (!gestured) { pending = text; return; }   // 还没有手势：先存着，第一次碰屏幕立刻补念
-    speakNow(text, force);
+    if (!gestured) { pendingParts = [text]; return; }  // 还没有手势：先存着，碰屏幕立刻补念
+    if (!force && text === spokenText && Date.now() - spokenAt < 1500) return;
+    queue = [text];
+    playNext();
   }
 
   function stopSpeak() {
-    pending = "";
+    queue.length = 0;
+    pendingParts = [];
+    if (detectTimer) { clearTimeout(detectTimer); detectTimer = null; }
     try { if (window.speechSynthesis) window.speechSynthesis.cancel(); } catch (e) {}
   }
 
-  window.QGSound = {
-    init: function (cfg) {
-      cfg = cfg || {};
-      soundOn = cfg.sound !== false;
-      speakOn = cfg.speak !== false;
-      ["pointerdown", "touchstart", "keydown", "click"].forEach(function (ev) {
-        document.addEventListener(ev, unlock, { passive: true });
-      });
-      // 在家长端点「试听」时，这次调用本身就发生在点击里，
-      // 属于用户手势，可以直接激活（孩子端页面自动打开时没有手势，只能等孩子碰屏幕）
-      try {
-        if (navigator.userActivation && navigator.userActivation.isActive) unlock();
-      } catch (e) {}
-      if (window.speechSynthesis && window.speechSynthesis.getVoices) {
-        try { window.speechSynthesis.getVoices(); } catch (e) {}
-        window.speechSynthesis.onvoiceschanged = function () { voice = null; zhVoice(); };
-      }
-    },
-    set: function (cfg) {
-      cfg = cfg || {};
-      if ("sound" in cfg) soundOn = cfg.sound !== false;
-      if ("speak" in cfg) { speakOn = cfg.speak !== false; if (!speakOn) stopSpeak(); }
-    },
-    tap: function () { beep(880, 0.005, 0.05, "triangle", 0.06); },
-    right: function () { beep(784, 0.005, 0.09, "sine", 0.14); beep(1175, 0.1, 0.14, "sine", 0.13); },
-    wrong: function () { beep(196, 0.005, 0.12, "square", 0.07, 150); beep(165, 0.15, 0.16, "square", 0.06, 118); },
-    done: function () {
-      var ns = [523, 659, 784, 1047];
-      for (var i = 0; i < ns.length; i++) beep(ns[i], 0.02 + i * 0.1, 0.13, "sine", 0.13);
-    },
-    say: say,
-    stop: stopSpeak,
-    // 家长端「试听」按钮：这次点击本身就是手势，直接激活
-    unlock: unlock,
-    // 手动「再念一遍」（孩子点 🔊 按钮时用，本身是手势）
-    again: function (text) { unlock(); say(text, true); },
-    // 给排查用：控制台敲 QGSound.state() 能看到开关、有没有手势、念了几句
-    state: function () {
-      return {
-        sound: soundOn, speak: speakOn, played: played, said: said,
-        ctx: ctx ? ctx.state : "none", gestured: gestured,
-        pending: pending ? pending.slice(0, 12) : "",
-        voices: (window.speechSynthesis ? (window.speechSynthesis.getVoices() || []).length : -1),
-        speaking: !!(window.speechSynthesis && window.speechSynthesis.speaking)
-      };
+  api.init = function (cfg) {
+    cfg = cfg || {};
+    soundOn = cfg.sound !== false;
+    speakOn = cfg.speak !== false;
+    ["pointerdown", "touchstart", "keydown", "click"].forEach(function (ev) {
+      document.addEventListener(ev, unlock, { passive: true });
+    });
+    // 家长端点「试听」时这次调用本身就发生在点击里，可以直接激活
+    try {
+      if (navigator.userActivation && navigator.userActivation.isActive) unlock();
+    } catch (e) {}
+    if (window.speechSynthesis && window.speechSynthesis.getVoices) {
+      try { window.speechSynthesis.getVoices(); } catch (e) {}
+      window.speechSynthesis.onvoiceschanged = function () { voice = null; zhVoice(); };
     }
   };
+  api.set = function (cfg) {
+    cfg = cfg || {};
+    if ("sound" in cfg) soundOn = cfg.sound !== false;
+    if ("speak" in cfg) { speakOn = cfg.speak !== false; if (!speakOn) stopSpeak(); }
+  };
+  api.tap = function () { beep(880, 0.005, 0.05, "triangle", 0.06); };
+  api.right = function () { beep(784, 0.005, 0.09, "sine", 0.14); beep(1175, 0.1, 0.14, "sine", 0.13); };
+  api.wrong = function () { beep(196, 0.005, 0.12, "square", 0.07, 150); beep(165, 0.15, 0.16, "square", 0.06, 118); };
+  api.done = function () {
+    var ns = [523, 659, 784, 1047];
+    for (var i = 0; i < ns.length; i++) beep(ns[i], 0.02 + i * 0.1, 0.13, "sine", 0.13);
+  };
+  api.ask = ask;
+  api.say = say;
+  api.stop = stopSpeak;
+  api.unlock = unlock;
+  // 孩子点 🔊 / 家长试听：本身是手势，强制重念（题干 + 选项）
+  api.again = function (prompt, options) {
+    unlock();
+    ask(prompt, options);
+  };
+  // 给排查用：控制台敲 QGSound.state() 能看到开关、有没有手势、念了几句
+  api.state = function () {
+    return {
+      sound: soundOn, speak: speakOn, played: played, said: said,
+      ctx: ctx ? ctx.state : "none", gestured: gestured,
+      queue: queue.slice(0, 3),
+      pending: pendingParts.slice(0, 2),
+      voices: (window.speechSynthesis ? (window.speechSynthesis.getVoices() || []).length : -1),
+      speaking: !!(window.speechSynthesis && window.speechSynthesis.speaking)
+    };
+  };
+  // 页面里赋值：被浏览器拦下时提示「点一下」/ 手势后要重画界面时用
+  api.onNeedTap = null;
+  api.onUnlock = null;
+  api.isGestured = function () { return gestured; };
+  window.QGSound = api;
 })();

@@ -18,6 +18,7 @@ let speakEvery = 0;
 let lastAct = Date.now();
 let ticking = false;
 let curPrompt = "";
+let curOptions = [];
 
 // 音效/读题的壳：老固件没有 sound.js 也不会报错
 const S = window.QGSound || { init(){}, set(){}, tap(){}, right(){}, wrong(){}, done(){}, say(){}, stop(){} };
@@ -29,6 +30,9 @@ function fmtMin(sec) {
 
 function boot() {
   if (PREVIEW) $("#preview-tag").hidden = false;
+  // 浏览器拦下自动读题时提示孩子点一下；一点屏幕就补念并收起提示
+  S.onNeedTap = showTapHint;
+  S.onUnlock = hideTapHint;
 
   if (USE_DRAFT && PREVIEW) {
     try {
@@ -122,7 +126,8 @@ function drawQuestion() {
     <div class="qtag">第 ${idx + 1} / ${total} 题 · ${esc(q.label || "")}</div>
     ${visBlock(q)}
     <p class="prompt">${esc(q.prompt)}</p>
-    ${quiz.speak === false ? "" : `<button class="say-btn" id="say-btn" type="button">🔊 听题目</button>`}
+    ${quiz.speak === false ? "" : `<button class="say-btn" id="say-btn" type="button">🔊 读题目和选项</button>`}
+    <div class="tap-hint" id="tap-hint" hidden>👆 点一下屏幕，我来读题</div>
     <div class="opts cols-${q.options.length === 4 ? 2 : q.options.length === 3 ? 3 : 2}" id="opts">
       ${q.options.map(o => `<button class="opt" data-v="${esc(o)}">${esc(o)}</button>`).join("")}
     </div>
@@ -133,10 +138,13 @@ function drawQuestion() {
     btn.addEventListener("click", () => pick(btn, q));
   });
   const sayBtn = $("#say-btn");
-  if (sayBtn) sayBtn.addEventListener("click", () => S.again(q.prompt));
+  if (sayBtn) sayBtn.addEventListener("click", () => S.again(q.prompt, q.options));
   curPrompt = q.prompt;
+  curOptions = q.options || [];
   lastAct = Date.now();
-  S.say(q.prompt);
+  // 一进页面就念：题干 + 选项。浏览器若拦下自动播放，onNeedTap 会提示点一下
+  S.ask(curPrompt, curOptions);
+  hideTapHint();
   startIdleSpeak();
 }
 
@@ -153,7 +161,7 @@ function startIdleSpeak() {
     const sp = window.speechSynthesis;
     if (sp && sp.speaking) return;                     // 正在念就不打断，下一拍再看
     lastAct = Date.now();
-    S.say(curPrompt);
+    S.ask(curPrompt, curOptions);
   };
   setTimeout(tick, 1000);
 }
@@ -232,8 +240,20 @@ function submit() {
   }).catch(() => renderError("网络断开了，稍后再试"));
 }
 
+function showTapHint() {
+  let el = document.getElementById("tap-hint");
+  if (!el) return;
+  el.hidden = false;
+}
+function hideTapHint() {
+  const el = document.getElementById("tap-hint");
+  if (el) el.hidden = true;
+}
+
 function showDone(minutes) {
-  curPrompt = "";   // 答完了就不再重复念题
+  curPrompt = "";
+  curOptions = [];
+  hideTapHint();
   S.done();
   card.innerHTML = `<div class="done">
     <div class="big">🎉</div>

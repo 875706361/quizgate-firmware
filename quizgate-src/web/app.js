@@ -913,7 +913,7 @@ function bind() {
       const on = $("#set-speak").checked;
       QGSound.set({ sound: false, speak: on });
       if (!on) { toast("语音读题已关"); return; }
-      QGSound.again("树上有三只小鸟，又飞来两只，一共几只？");
+      QGSound.again("树上有三只小鸟，又飞来两只，一共几只？", ["4", "5", "6"]);
       setTimeout(() => QGSound.set({ sound: true }), 100);
     });
   }
