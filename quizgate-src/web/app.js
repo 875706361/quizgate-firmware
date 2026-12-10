@@ -774,11 +774,18 @@ function voiceSelfCheck() {
     out.textContent = "✘ 这个浏览器不支持语音合成，孩子端也念不出来。";
     return;
   }
+  const audioN = window.QGSound && QGSound.state ? (QGSound.state().audioIdx | 0) : -1;
+  const tail = audioN > 0 ? `；路由器内置读音 ${audioN} 条（孩子端主要靠它出声）` : "；路由器内置读音表没取到（页面没连上路由器？）";
   const vs = speechSynthesis.getVoices() || [];
   const zh = vs.filter(v => /^zh/i.test(v.lang || ""));
   const head = `语音引擎 ${vs.length} 个，其中中文 ${zh.length} 个`;
+  if (audioN > 0) {
+    // 有内置读音：孩子端一定有声音，设备语音只是兜底
+    out.textContent = `✔ 内置读音可用${tail}；${head}${zh.length ? "（兜底用）" : "（缺中文声音，只影响内置读音缺失的句子）"}`;
+    return;
+  }
   if (!vs.length) {
-    out.textContent = `✘ ${head}：这台设备没装语音引擎。到「设置 → 无障碍 → 文字转语音」选一个引擎（Google 语音服务 / 小米语音引擎），装好刷新页面再试。`;
+    out.textContent = `✘ ${head}：这台设备没装语音引擎，内置读音也没取到${tail}。先确认孩子端页面是连着路由器打开的（别用 4G），再刷新；仍不行就到「设置 → 无障碍 → 文字转语音」装一个引擎。`;
     return;
   }
   if (!zh.length) {
@@ -955,7 +962,12 @@ function bind() {
       const on = $("#set-speak").checked;
       QGSound.set({ sound: false, speak: on });
       if (!on) { toast("语音读题已关"); return; }
-      QGSound.again("树上有三只小鸟，又飞来两只，一共几只？", ["4", "5", "6"]);
+      // 直接念一道真实题目，家长听到的就是孩子听到的
+      fetch("/api/bank?level=k&count=1").then(r => r.json()).then(d => {
+        const q = (d.questions || [])[0];
+        if (q) QGSound.again(q.prompt, q.options || []);
+        else QGSound.again("数一数，图里有几个？", ["5", "6", "7"]);
+      }).catch(() => QGSound.again("数一数，图里有几个？", ["5", "6", "7"]));
       setTimeout(() => QGSound.set({ sound: true }), 100);
     });
   }

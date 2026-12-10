@@ -167,7 +167,7 @@ function drawQuestion() {
     <div class="qtag">${round === 2 ? "错题重做 · " : ""}第 ${idx + 1} / ${queue.length} 题 · ${esc(q.label || "")}</div>
     ${visBlock(q)}
     <p class="prompt">${esc(q.prompt)}</p>
-    <div class="no-voice" id="no-voice" hidden>🔇 这台设备没有中文语音引擎，题目念不出来。请到 <b>设置 → 无障碍 → 文字转语音</b> 选一个引擎（如「Google 语音服务」「小米语音引擎」），装好后刷新本页。</div>
+    <div class="no-voice" id="no-voice" hidden>🔇 朗读没出声：路由器上的读音文件没取到，这台设备也没有中文语音引擎。先点下面的 🔊 再试；还不行就连家里的 WiFi 刷新本页（别在 4G 下打开）。</div>
     ${quiz.speak === false ? "" : `<button class="say-btn" id="say-btn" type="button">🔊 读题目和选项</button>`}
     <div class="tap-hint" id="tap-hint" hidden>👆 点一下屏幕，我来读题</div>
     <div class="read-gate" id="read-gate">👂 先听我读完题目，想一想再点</div>

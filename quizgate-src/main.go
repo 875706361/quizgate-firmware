@@ -30,7 +30,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.23"
+var appVersion = "1.5.24"
 
 const nftTable = "quizgate"
 
@@ -2894,6 +2894,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("/api/mistakes", a.handleMistakes)
 	mux.HandleFunc("/portal", a.handlePortal)
 	mux.HandleFunc("/img/", a.handleImg)
+	mux.HandleFunc("/audio/", a.handleAudio)
 	mux.HandleFunc("/api/img", a.handleImgUpload)
 	mux.HandleFunc("/api/img/list", a.handleImgList)
 	for _, p := range []string{"/generate_204", "/gen_204", "/hotspot-detect.html", "/connecttest.txt", "/ncsi.txt", "/canonical.html", "/success.txt"} {

@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"testing"
@@ -1099,6 +1100,206 @@ func TestMistakesRecordedAndListed(t *testing.T) {
 	}
 	if d.WrongTotal != 0 {
 		t.Fatalf("清空后计数也应归零: %d", d.WrongTotal)
+	}
+}
+
+// ---- 内置读音（/audio）覆盖自检 ----
+// 设备自带语音引擎在国产平板 / captive portal WebView 里经常没有声音，
+// 所以读题靠 web/audio 里预先生成的语音片段。这里守住两件事：
+// 1) index.json 存在且引用的文件都在二进制里（不会 404）；
+// 2) 生成器会出的每一道题（题干 + 选项）都能整句或按数字切段凑出读音。
+// 改了 genQuestionAt 的文案却没重跑 tools/gen_audio.py，这里就会红。
+
+var audioSym = strings.NewReplacer(
+	"○", "圆形", "●", "圆形", "◯", "圆形", "⚪", "圆形",
+	"△", "三角形", "▲", "三角形", "🔺", "三角形", "🔻", "三角形",
+	"■", "正方形", "□", "正方形", "◻", "正方形",
+	"★", "星星", "☆", "星星",
+	"×", "乘", "÷", "除以", "+", "加", "=", "等于",
+	"🍎", "苹果", "🍌", "香蕉", "🍇", "葡萄", "🐟", "鱼", "🐱", "小猫", "🐶", "小狗",
+	"☀️", "太阳", "☀", "太阳", "⭐", "星星", "🌙", "月亮",
+	"🔴", "红色", "🔵", "蓝色", "🟢", "绿色",
+)
+
+func audioNorm(s string) string {
+	s = audioSym.Replace(s)
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r >= 0x1F000 && r <= 0x1FAFF,
+			r >= 0x2600 && r <= 0x27BF,
+			r >= 0x2B00 && r <= 0x2BFF,
+			r >= 0x2190 && r <= 0x21FF,
+			r >= 0x1F1E6 && r <= 0x1F1FF,
+			r == 0xFE0F, r == 0x200D:
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return strings.Join(strings.Fields(b.String()), " ")
+}
+
+func audioFrags(s string) []string {
+	s = audioNorm(s)
+	var out []string
+	var buf []rune
+	flush := func() {
+		v := strings.TrimSpace(string(buf))
+		buf = buf[:0]
+		if v == "" {
+			return
+		}
+		for _, r := range v {
+			if (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= 0x4E00 && r <= 0x9FFF) {
+				out = append(out, v)
+				return
+			}
+		}
+	}
+	inNum := false
+	num := []rune{}
+	closeNum := func() {
+		if len(num) > 0 {
+			out = append(out, string(num))
+			num = num[:0]
+		}
+		inNum = false
+	}
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			flush()
+			inNum = true
+			num = append(num, r)
+			continue
+		}
+		if inNum {
+			closeNum()
+		}
+		buf = append(buf, r)
+	}
+	closeNum()
+	flush()
+	return out
+}
+
+func audioIndex(t *testing.T) map[string]string {
+	t.Helper()
+	raw, err := webFiles.ReadFile("web/audio/index.json")
+	if err != nil {
+		t.Fatalf("读不到 web/audio/index.json：%v（先跑 tools/gen_audio.py）", err)
+	}
+	var idx map[string]string
+	if err := json.Unmarshal(raw, &idx); err != nil {
+		t.Fatalf("index.json 解析失败：%v", err)
+	}
+	if len(idx) < 300 {
+		t.Fatalf("读音表只有 %d 条，太少，reading 会大面积退回设备嗓音", len(idx))
+	}
+	return idx
+}
+
+func audioPlayable(idx map[string]string, text string) bool {
+	n := audioNorm(text)
+	if n == "" {
+		return true // 只有图标/标点的选项不用念
+	}
+	if _, ok := idx[n]; ok {
+		return true
+	}
+	frags := audioFrags(n)
+	if len(frags) == 0 {
+		return false
+	}
+	for _, f := range frags {
+		if _, ok := idx[f]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// 给 tools/gen_audio.py 导出「孩子端会念到的所有文本」清单：
+//
+//	QG_DUMP_TEXTS=/tmp/gen_texts.json go test -run TestDumpSpeakableTexts
+//
+// 改了 jobCards / lifeCards / genQuestionAt 的文案后重跑一次，再跑 gen_audio.py 补语音。
+func TestDumpSpeakableTexts(t *testing.T) {
+	out := os.Getenv("QG_DUMP_TEXTS")
+	if out == "" {
+		t.Skip("未设置 QG_DUMP_TEXTS，跳过导出")
+	}
+	set := map[string]bool{}
+	add := func(s string) {
+		if strings.TrimSpace(s) != "" {
+			set[s] = true
+		}
+	}
+	for _, c := range jobCards {
+		add(c.clue)
+		add(c.name)
+	}
+	for _, c := range lifeCards {
+		add(c.prompt)
+		add(c.answer)
+		for _, w := range c.wrong {
+			add(w)
+		}
+	}
+	for _, lv := range []string{"k", "p"} {
+		for _, typ := range levelTypes[lv] {
+			for i := 0; i < 60; i++ {
+				q := genQuestionAt(lv, typ)
+				add(q.Prompt)
+				for _, o := range q.Options {
+					add(o)
+				}
+			}
+		}
+	}
+	texts := make([]string, 0, len(set))
+	for k := range set {
+		texts = append(texts, k)
+	}
+	sort.Strings(texts)
+	b, err := json.MarshalIndent(map[string]interface{}{"texts": texts}, "", " ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(out, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("导出 %d 条文本 → %s", len(texts), out)
+}
+
+func TestAudioIndexFilesExist(t *testing.T) {
+	idx := audioIndex(t)
+	for text, file := range idx {
+		if _, err := webFiles.ReadFile("web/audio/" + file); err != nil {
+			t.Fatalf("读音表里的文件缺失：%q → %s", text, file)
+		}
+	}
+}
+
+func TestEveryGeneratedQuestionIsSpeakable(t *testing.T) {
+	idx := audioIndex(t)
+	for _, lv := range []string{"k", "p"} {
+		for _, typ := range levelTypes[lv] {
+			for i := 0; i < 12; i++ {
+				q := genQuestionAt(lv, typ)
+				if !audioPlayable(idx, q.Prompt) {
+					t.Fatalf("%s/%s 题干没有读音：%q", lv, typ, q.Prompt)
+				}
+				for _, o := range q.Options {
+					if !audioPlayable(idx, o) {
+						t.Fatalf("%s/%s 选项没有读音：%q（题干 %q）", lv, typ, o, q.Prompt)
+					}
+				}
+				// 客户端念选项时会先说「请选择：」，这句是运行时拼的，得单独有
+				if _, ok := idx[audioNorm("请选择：")]; !ok {
+					t.Fatalf("读音表缺少「请选择：」，选项念不出来")
+				}
+			}
+		}
 	}
 }
 

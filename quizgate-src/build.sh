@@ -3,10 +3,10 @@
 set -e
 cd "$(dirname "$0")"
 
-VERSION="1.5.23"
+VERSION="1.5.24"
 
 # OpenWrt SDK 包需要一份独立源码目录
-rm -rf src && mkdir -p src && cp main.go go.mod src/ && cp -r web src/
+rm -rf src && mkdir -p src && cp main.go img.go audio.go go.mod src/ && cp -r web src/
 LDFLAGS="-s -w -X main.appVersion=$VERSION"
 
 build() {
