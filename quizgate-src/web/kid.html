@@ -87,11 +87,36 @@
   .opt.right{border-color:#34d399;background:#ecfdf5;color:#047857}
   @keyframes shake{0%,100%{transform:translateX(0)}25%{transform:translateX(-6px)}75%{transform:translateX(6px)}}
   .opt .num{font-size:30px}
+  /* 读题门：题目刚出来的 1.5 秒里选项不可点，看起来就是「还没准备好」 */
+  .opt[disabled]{opacity:.45;filter:grayscale(.45);box-shadow:0 4px 0 #e8edf6;cursor:default}
+  .opt.miss{border-color:#cbd5e1;background:#f8fafc;color:#94a3b8;text-decoration:line-through}
+  .read-gate{
+    margin:12px 0 3px;text-align:center;font-size:13px;color:#4f46e5;font-weight:600;
+    background:#eef2ff;border:1px solid #c7d2fe;border-radius:12px;padding:8px 10px;
+    transition:opacity .3s, transform .3s;
+  }
+  .read-gate.off{opacity:0;transform:translateY(-4px);pointer-events:none}
+  .skip-tip{margin-top:10px;text-align:center;font-size:13px;color:#b45309;background:#fffbeb;border:1px solid #fde68a;border-radius:10px;padding:7px}
+  /* 重做仍错的讲解卡 */
+  .teach{
+    position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:20;width:min(88vw,420px);
+    background:linear-gradient(180deg,#fff,#f5f3ff);border:2px solid #a78bfa;border-radius:16px;
+    box-shadow:0 18px 40px -18px rgba(76,29,149,.55);padding:14px 16px;transition:opacity .4s, transform .4s;
+  }
+  .teach.off{opacity:0;transform:translateX(-50%) translateY(10px)}
+  .teach-t{font-size:13px;color:#6d28d9;font-weight:700;margin-bottom:6px}
+  .teach-a{font-size:17px;color:#1e293b;margin-bottom:6px}
+  .teach-a b{color:#7c3aed;font-size:20px}
+  .teach-h{font-size:13px;color:#92400e;background:#fffbeb;border:1px solid #fde68a;border-radius:9px;padding:7px 9px}
   .hint{
     margin-top:16px;background:#fffbeb;border:1px solid #fde68a;color:#92400e;font-size:13px;
     padding:10px 13px;border-radius:12px;display:none;
   }
   .hint.on{display:block}
+  .no-voice{
+    margin-top:12px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:12.5px;
+    padding:10px 12px;border-radius:12px;line-height:1.6;
+  }
   .foot{margin-top:18px;font-size:12px;color:#8b96a8;text-align:center;line-height:1.6}
 
   /* 完成页 */
@@ -119,7 +144,7 @@
   @keyframes spin{to{transform:rotate(360deg)}}
 
   .preview-tag{position:fixed;top:12px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,.78);color:#fff;font-size:11px;padding:6px 12px;border-radius:999px;z-index:9}
-  @media (max-height:700px){ .card{padding:20px 18px} .scn{padding:8px;margin:8px 0 10px} .scn-it{font-size:21px} .scn-big{font-size:44px} .visual{font-size:26px} .visual.big{font-size:56px} .visual img.vimg{width:122px} .visual.big img.vimg{width:132px} .opt{min-height:66px} }
+  @media (max-height:700px){ .card{padding:20px 18px} .scn{padding:8px;margin:8px 0 10px} .scn-it{font-size:21px} .scn-big{font-size:44px} .visual{font-size:26px} .visual.big{font-size:56px} .visual img.vimg{width:122px} .visual.big img.vimg{width:132px} .opt{min-height:66px} .no-voice{font-size:11.5px;padding:8px 10px} .read-gate{font-size:12px;padding:6px 8px} }
 </style>
 </head>
 <body>

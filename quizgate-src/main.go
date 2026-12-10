@@ -30,7 +30,7 @@ import (
 //go:embed web
 var webFiles embed.FS
 
-var appVersion = "1.5.22"
+var appVersion = "1.5.23"
 
 const nftTable = "quizgate"
 
@@ -73,18 +73,29 @@ type Policy struct {
 	PushedAt  time.Time  `json:"pushedAt"`
 }
 
+// QuizResult 上一轮答题的结果，家长端用来判断孩子是真会还是乱点
+type QuizResult struct {
+	At     time.Time `json:"at"`
+	Total  int       `json:"total"`
+	First  int       `json:"first"`  // 首轮就答对
+	Redo   int       `json:"redo"`   // 重做补对
+	Missed int       `json:"missed"` // 两次都没对
+}
+
 // Mistake 一次答错的记录（家长端「错题」页用）：孩子选了什么、正确答案是什么
 type Mistake struct {
-	At     time.Time `json:"at"`
-	Device string    `json:"device"`
-	QID    string    `json:"id"`
-	Type   string    `json:"type"`
-	Label  string    `json:"label"`
-	Prompt string    `json:"prompt"`
-	Visual string    `json:"visual,omitempty"`
-	Scene  *Scene    `json:"scene,omitempty"`
-	Choice string    `json:"choice"`
-	Answer string    `json:"answer"`
+	At      time.Time `json:"at"`
+	Device  string    `json:"device"`
+	QID     string    `json:"id"`
+	Type    string    `json:"type"`
+	Label   string    `json:"label"`
+	Prompt  string    `json:"prompt"`
+	Visual  string    `json:"visual,omitempty"`
+	Scene   *Scene    `json:"scene,omitempty"`
+	Choice  string    `json:"choice"`
+	Answer  string    `json:"answer"`
+	Attempt int       `json:"attempt,omitempty"` // 这题第几次作答（1 首轮 / 2 重做）
+	Ms      int       `json:"ms,omitempty"`      // 从出题到点选项的耗时，秒选会被家长端标出来
 }
 
 type Device struct {
@@ -113,6 +124,12 @@ type Device struct {
 	Addrs       []string   `json:"-"`                     // 当前邻居表里的全部 IP（v4+v6）
 	BlockAddrs  []string   `json:"blockAddrs,omitempty"`  // 断网时下发的 IP，放行时按它清理
 	Mistakes    []Mistake  `json:"mistakes,omitempty"`    // 最近答错的题（最多 60 条）
+	// 本轮答题的「每题状态」，服务端记账：刷新页面、重开浏览器都清不掉，
+	// 这样「一直点直到点对」的刷法在协议层就失效了。
+	QuizMarks map[string]int `json:"quizMarks,omitempty"`
+	// 1 = 首轮（还没交过卷）；2 = 错题重做轮（交卷被告知有错题之后才开放）
+	QuizStage int         `json:"quizStage,omitempty"`
+	LastQuiz  *QuizResult `json:"lastQuiz,omitempty"`
 }
 
 type LogEntry struct {
@@ -158,11 +175,12 @@ type Config struct {
 	NewDeviceGraceMin int  `json:"newDeviceGraceMin"` // 新设备先给几分钟试用，0 = 立即答题
 
 	// 孩子端答题页的声音：提示音是现场合成的，读题用设备自带中文语音
-	Sound   bool   `json:"sound"`             // 答对/答错/完成的提示音
-	Speak   bool   `json:"speak"`             // 语音念题干
-	SpeakEvery int `json:"speakEvery"`        // 孩子多久没动就再念一遍题干（秒，0 = 只念一次）
-	BankURL string `json:"bankUrl,omitempty"` // 在线题库地址（空 = 不联网）
-	Schema  int    `json:"schema"`            // 配置迁移版本
+	Sound      bool   `json:"sound"`             // 答对/答错/完成的提示音
+	Speak      bool   `json:"speak"`             // 语音念题干
+	SpeakEvery int    `json:"speakEvery"`        // 孩子多久没动就再念一遍题干（秒，0 = 只念一次）
+	QuizStrict bool   `json:"quizStrict"`        // 严格答题：每题首答即定，错题只有一次重做机会
+	BankURL    string `json:"bankUrl,omitempty"` // 在线题库地址（空 = 不联网）
+	Schema     int    `json:"schema"`            // 配置迁移版本
 }
 
 type App struct {
@@ -1271,6 +1289,11 @@ func (a *App) loadConfig() {
 		}
 		a.cfg.Schema = 8
 	}
+	// v9：答题漏洞管控。老配置一律开严格模式，家长在设置里能关回去。
+	if a.cfg.Schema < 9 {
+		a.cfg.QuizStrict = true
+		a.cfg.Schema = 9
+	}
 	if a.cfg.SpeakEvery < 0 {
 		a.cfg.SpeakEvery = 0
 	}
@@ -1525,7 +1548,7 @@ func (a *App) tick() {
 			d.Blocked = true
 			d.QuizPending = true
 			a.applyBlock(d, true)
-			d.Quiz = a.newQuizFor(d.Policy)
+			d.Quiz = a.freshQuiz(d, d.Policy)
 			d.QuizAt = time.Now()
 			a.addLog("lock", fmt.Sprintf("%s 使用满 %d 分钟，已断网，等待答题", a.name(d), d.Policy.Minutes))
 			a.logf("warn", "%s 用满 %d 分钟，锁定并出题（%d 题）", a.name(d), d.Policy.Minutes, len(d.Quiz))
@@ -1591,6 +1614,13 @@ type deviceView struct {
 	Probation    bool      `json:"probation"`
 	AutoAdopted  bool      `json:"autoAdopted"`
 	OldMACs      []string  `json:"oldMacs,omitempty"`
+	// 本轮答题的实时进度 / 一次答对情况，家长端用来判断孩子是真会还是乱点
+	QuizDone   int         `json:"quizDone,omitempty"`   // 已定下来的题数（答过或跳过）
+	QuizFirst  int         `json:"quizFirst,omitempty"`  // 首轮就答对的题数
+	QuizRedo   int         `json:"quizRedo,omitempty"`   // 首轮错、在重做轮补对的题数
+	QuizMissed int         `json:"quizMissed,omitempty"` // 两次都没做对的题数
+	QuizRush   int         `json:"quizRush,omitempty"`   // 出题 1.2 秒内就点下去的「秒选」次数
+	LastQuiz   *QuizResult `json:"lastQuiz,omitempty"`
 }
 
 func policyCount(p *Policy) int {
@@ -1941,6 +1971,23 @@ func (a *App) view(d *Device) deviceView {
 		Blocked: d.Blocked, Ignored: d.Ignored, UnlockUntil: d.UnlockUntil, LastSeen: d.LastSeen,
 		RandomMAC: isRandomMAC(d.MAC), Probation: d.Probation, AutoAdopted: d.AutoAdopted, OldMACs: d.OldMACs,
 	}
+	for _, m := range d.QuizMarks {
+		v.QuizDone++
+		switch m {
+		case markRight:
+			v.QuizFirst++
+		case markRedoOK:
+			v.QuizRedo++
+		case markMissed:
+			v.QuizMissed++
+		}
+	}
+	for _, m := range d.Mistakes {
+		if m.Ms > 0 && m.Ms < 1200 {
+			v.QuizRush++
+		}
+	}
+	v.LastQuiz = d.LastQuiz
 	if d.Policy != nil {
 		v.Minutes = d.Policy.Minutes
 		v.Level = policyLevel(d.Policy)
@@ -2109,6 +2156,7 @@ func (a *App) handlePush(w http.ResponseWriter, r *http.Request) {
 	d.Blocked = false
 	d.QuizPending = false
 	d.Quiz = nil
+	d.QuizMarks = nil
 	d.Probation = false
 	d.UnlockUntil = time.Time{}
 	if d.Round == 0 {
@@ -2165,7 +2213,7 @@ func (a *App) handleDeviceAction(w http.ResponseWriter, r *http.Request) {
 		d.QuizPending = true
 		d.UnlockUntil = time.Time{} // 手动断网优先于之前的临时放行
 		d.UsedSec = d.Policy.Minutes * 60
-		d.Quiz = a.newQuizFor(d.Policy)
+		d.Quiz = a.freshQuiz(d, d.Policy)
 		d.QuizAt = time.Now()
 		a.applyBlock(d, true)
 		a.addLog("lock", fmt.Sprintf("家长手动断网：%s", a.name(d)))
@@ -2302,7 +2350,16 @@ func (a *App) handleConfig(w http.ResponseWriter, r *http.Request) {
 	if req.Types == nil {
 		req.Types = map[string][]string{}
 	}
+	// 严格模式开关一改，本轮已有的半截记录就作废：不然孩子会被上一套规则
+	// 记下的 mark 卡住（比如已在重做轮，家长关掉严格后又打不开）。
+	strictChanged := a.cfg.QuizStrict != req.QuizStrict
 	a.cfg = req
+	if strictChanged {
+		for _, d := range a.state.Devices {
+			d.QuizMarks = nil
+			d.QuizStage = 0
+		}
+	}
 	a.saveConfig()
 	if !a.cfg.Enabled {
 		for _, d := range a.state.Devices {
@@ -2380,7 +2437,7 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 	qs := quizQuestions(d)
 	if d.Blocked || d.QuizPending {
 		if len(qs) == 0 {
-			d.Quiz = a.newQuizFor(d.Policy)
+			d.Quiz = a.freshQuiz(d, d.Policy)
 			d.QuizAt = time.Now()
 			qs = d.Quiz
 			_ = a.save()
@@ -2395,21 +2452,25 @@ func (a *App) handleQuiz(w http.ResponseWriter, r *http.Request) {
 		// 孩子明明都答对了还是过不了
 		if d.Blocked || d.QuizPending {
 			d.Quiz = qs
+			d.QuizMarks = nil
 			d.QuizAt = time.Now()
 			_ = a.save()
 		}
 	}
 	writeJSON(w, 200, map[string]interface{}{
-		"state":     "locked",
-		"mac":       d.MAC,
-		"device":    a.name(d),
-		"minutes":   d.Policy.Minutes,
-		"round":     d.Round,
-		"random":    d.Policy.Random,
-		"questions": publicQuestions(qs),
-		"preview":   preview,
-		"sound":     a.cfg.Sound,
-		"speak":     a.cfg.Speak,
+		"state":      "locked",
+		"mac":        d.MAC,
+		"device":     a.name(d),
+		"minutes":    d.Policy.Minutes,
+		"round":      d.Round,
+		"random":     d.Policy.Random,
+		"questions":  publicQuestions(qs),
+		"strict":     a.cfg.QuizStrict,
+		"marks":      d.QuizMarks,
+		"stage":      d.QuizStage,
+		"preview":    preview,
+		"sound":      a.cfg.Sound,
+		"speak":      a.cfg.Speak,
 		"speakEvery": a.cfg.SpeakEvery,
 	})
 }
@@ -2447,6 +2508,8 @@ func (a *App) handleCheck(w http.ResponseWriter, r *http.Request) {
 		MAC    string `json:"mac"`
 		ID     string `json:"id"`
 		Choice string `json:"choice"`
+		Round  int    `json:"round"` // 1 = 首轮，2 = 错题重做；缺省说明是老客户端
+		Ms     int    `json:"ms"`    // 从出题到点下选项用了多少毫秒（识别秒选）
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "请求格式错误"})
@@ -2459,25 +2522,75 @@ func (a *App) handleCheck(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]string{"error": "没有答题任务"})
 		return
 	}
+	round := req.Round
+	if round < 1 {
+		round = 1
+	}
+	// 老客户端不发 round：为了不让缓存里的旧页面卡死，这一种请求退回旧行为
+	// （可以反复点）；新页面一定带 round，所以正常孩子端是被约束的。
+	strict := a.cfg.QuizStrict && req.Round > 0
 	for _, q := range quizQuestions(d) {
-		if q.ID == req.ID {
-			if req.Choice == q.Answer {
-				writeJSON(w, 200, map[string]interface{}{"ok": true})
+		if q.ID != req.ID {
+			continue
+		}
+		if d.QuizMarks == nil {
+			d.QuizMarks = map[string]int{}
+		}
+		mark := d.QuizMarks[q.ID]
+		// 首答即定：这一轮里答过的题不再接受第二次尝试。
+		// 刷新页面、重开浏览器、重放请求都绕不过，因为记账在路由器上。
+		if strict {
+			// 首轮：这题没答过、且还没进重做阶段；重做轮：必须服务端已经放行到重做，
+			// 而且这题确实是首轮错的。客户端自己说 round=2 不算，得看服务端的阶段。
+			if round == 1 && (mark != 0 || d.QuizStage == 2) {
+				writeJSON(w, 200, map[string]interface{}{"ok": false, "dup": true, "final": true})
 				return
 			}
-			// 答错当场记账：家长端「错题」页要能看到孩子选了什么、正确答案是什么
-			d.WrongTotal++
-			d.Mistakes = appendMistakes(d.Mistakes, Mistake{
-				At: time.Now(), Device: a.name(d), QID: q.ID, Type: q.Type, Label: q.Label,
-				Prompt: q.Prompt, Visual: q.Visual, Scene: q.Scene,
-				Choice: req.Choice, Answer: q.Answer,
-			})
-			a.addLog("fail", fmt.Sprintf("%s 答错「%s」：选了 %s，正确是 %s", a.name(d), truncRunes(q.Prompt, 22), req.Choice, q.Answer))
-			a.logf("warn", "%s 答错一题（%s）选 %s / 正解 %s", a.name(d), q.ID, req.Choice, q.Answer)
-			_ = a.save()
-			writeJSON(w, 200, map[string]interface{}{"ok": false})
+			if round >= 2 && (mark != markRetry || d.QuizStage != 2) {
+				writeJSON(w, 200, map[string]interface{}{"ok": false, "dup": true, "final": true})
+				return
+			}
+		}
+		if req.Choice == q.Answer {
+			if strict {
+				if round >= 2 {
+					d.QuizMarks[q.ID] = markRedoOK
+				} else {
+					d.QuizMarks[q.ID] = markRight
+				}
+				_ = a.save()
+			}
+			writeJSON(w, 200, map[string]interface{}{"ok": true})
 			return
 		}
+		// 答错当场记账：家长端「错题」页要能看到孩子选了什么、正确答案是什么
+		d.WrongTotal++
+		d.Mistakes = appendMistakes(d.Mistakes, Mistake{
+			At: time.Now(), Device: a.name(d), QID: q.ID, Type: q.Type, Label: q.Label,
+			Prompt: q.Prompt, Visual: q.Visual, Scene: q.Scene,
+			Choice: req.Choice, Answer: q.Answer, Attempt: round, Ms: req.Ms,
+		})
+		a.addLog("fail", fmt.Sprintf("%s 答错「%s」：选了 %s，正确是 %s", a.name(d), truncRunes(q.Prompt, 22), req.Choice, q.Answer))
+		a.logf("warn", "%s 答错一题（%s）选 %s / 正解 %s", a.name(d), q.ID, req.Choice, q.Answer)
+		if strict && round >= 2 {
+			// 重做也错：这题算没学会，把答案和提示交回去让孩子照着看一遍
+			d.QuizMarks[q.ID] = markMissed
+			_ = a.save()
+			writeJSON(w, 200, map[string]interface{}{
+				"ok": false, "final": true, "missed": true,
+				"answer": q.Answer, "hint": q.Hint,
+			})
+			return
+		}
+		if strict {
+			d.QuizMarks[q.ID] = markRetry
+			_ = a.save()
+			writeJSON(w, 200, map[string]interface{}{"ok": false, "final": true})
+			return
+		}
+		_ = a.save()
+		writeJSON(w, 200, map[string]interface{}{"ok": false})
+		return
 	}
 	writeJSON(w, 404, map[string]string{"error": "题目不存在"})
 }
@@ -2556,14 +2669,50 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	qs := quizQuestions(d)
 	correct := 0
 	wrong := []string{}
-	for _, q := range qs {
-		if req.Answers[q.ID] == q.Answer {
-			correct++
-		} else {
-			wrong = append(wrong, q.ID)
+	missed := []string{}
+	if a.cfg.QuizStrict {
+		// 严格模式：不看客户端交上来的 answers（那玩意能伪造），
+		// 只认服务端记的每题 mark。没答完 → 让孩子回去答；
+		// 首轮错、还没重做 → 让他进重做轮；重做也错的放行但留账。
+		redo := []string{}
+		pending := []string{}
+		for _, q := range qs {
+			switch d.QuizMarks[q.ID] {
+			case markRight, markRedoOK:
+			case markRetry:
+				redo = append(redo, q.ID)
+			case markMissed:
+				missed = append(missed, q.ID)
+			default:
+				pending = append(pending, q.ID)
+			}
+		}
+		if len(pending) > 0 {
+			writeJSON(w, 200, map[string]interface{}{"ok": false, "need": "answer", "pending": pending})
+			return
+		}
+		if len(redo) > 0 {
+			d.QuizStage = 2
+			_ = a.save()
+			a.logf("info", "%s 首轮错 %d 题，进重做轮", a.name(d), len(redo))
+			writeJSON(w, 200, map[string]interface{}{"ok": false, "need": "redo", "redo": redo})
+			return
+		}
+		correct = len(qs) - len(missed)
+		if len(missed) > 0 {
+			a.addLog("fail", fmt.Sprintf("%s 有 %d 道题重做也没做对，已放行并记入错题", a.name(d), len(missed)))
+			a.logf("warn", "%s 重做仍错 %d 题，放行（记错题）", a.name(d), len(missed))
+		}
+	} else {
+		for _, q := range qs {
+			if req.Answers[q.ID] == q.Answer {
+				correct++
+			} else {
+				wrong = append(wrong, q.ID)
+			}
 		}
 	}
-	if correct != len(qs) {
+	if correct != len(qs) && !a.cfg.QuizStrict {
 		d.Attempts++
 		d.WrongTotal += len(qs) - correct
 		for _, q := range qs {
@@ -2586,9 +2735,23 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]interface{}{"ok": false, "correct": correct, "total": len(qs), "wrong": wrong})
 		return
 	}
+	res := &QuizResult{At: time.Now(), Total: len(qs)}
+	for _, q := range qs {
+		switch d.QuizMarks[q.ID] {
+		case markRight:
+			res.First++
+		case markRedoOK:
+			res.Redo++
+		case markMissed:
+			res.Missed++
+		}
+	}
+	d.LastQuiz = res
 	d.Blocked = false
 	d.QuizPending = false
 	d.Quiz = nil
+	d.QuizMarks = nil
+	d.QuizStage = 0
 	d.UsedSec = 0
 	d.LastBytes = 0
 	if d.Probation {
@@ -2601,14 +2764,15 @@ func (a *App) handleSubmit(w http.ResponseWriter, r *http.Request) {
 	}
 	d.Round++
 	d.Passed++
-	d.Correct += len(qs)
+	d.Correct += correct
 	d.Attempts = 0
 	a.applyBlock(d, false)
 	a.addLog("pass", fmt.Sprintf("%s 全部答对，解锁并重新计时 %d 分钟", a.name(d), d.Policy.Minutes))
 	a.logf("info", "%s 答对 %d 题，解锁，下一轮 %d 分钟", a.name(d), len(qs), d.Policy.Minutes)
 	_ = a.save()
 	writeJSON(w, 200, map[string]interface{}{
-		"ok": true, "correct": correct, "total": correct, "minutes": d.Policy.Minutes, "device": a.name(d),
+		"ok": true, "correct": correct, "total": len(qs), "minutes": d.Policy.Minutes, "device": a.name(d),
+		"missed": missed,
 	})
 }
 
@@ -2749,7 +2913,24 @@ const bankMaxBytes = 4 << 20 // 题库文件上限 4MB，防止拉个视频回�
 
 // configSchema 当前配置版本；家长保存设置时必须原样带回，
 // 否则下次启动会重新跑迁移把 autoManage 之类的改动冲掉。
-const configSchema = 8
+const configSchema = 9
+
+// 每题在本轮答题里的状态。首答即定：点错就记成 markRetry，
+// 这题在本轮再点也不会被接受；只允许在「错题重做轮」再答一次。
+const (
+	markRight  = 1 // 首轮答对
+	markRetry  = 2 // 首轮答错，等重做
+	markRedoOK = 3 // 重做答对
+	markMissed = 4 // 重做仍错，收卷时给讲解
+)
+
+// freshQuiz 出新一轮题：题目标识换了，旧的答题记录必须一起清掉，
+// 否则新题会被上一轮的 mark 卡住，孩子怎么点都是「已经答过」。
+func (a *App) freshQuiz(d *Device, p *Policy) []Question {
+	d.QuizMarks = nil
+	d.QuizStage = 1
+	return a.newQuizFor(p)
+}
 
 // defaultSpeakEvery 孩子发呆多久再念遍题干（秒）。5 秒是实测下来的平衡点：
 // 孩子刚看完题还没想完不会被追着念，真走神了又能很快拉回来。

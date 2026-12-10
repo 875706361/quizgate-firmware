@@ -1315,4 +1315,212 @@ func TestSoundSettingsReachKidPage(t *testing.T) {
 	if !strings.Contains(string(js), "AudioContext") || !strings.Contains(string(js), "speechSynthesis") {
 		t.Fatal("sound.js 应同时有合成音效和语音读题")
 	}
+	// 设备连语音引擎都没有时，不能一直显示「点一下屏幕，我来读题」骗人
+	if !strings.Contains(string(js), "onNoVoice") || !strings.Contains(string(js), "voiceCount") {
+		t.Fatal("sound.js 缺少「没有语音引擎」的识别与提示")
+	}
+}
+
+// ---------- 答题漏洞管控：首答即定 + 错题重做轮 ----------
+
+func strictApp(t *testing.T) (*App, *httptest.Server) {
+	t.Helper()
+	a := newTestApp(t)
+	a.cfg.QuizStrict = true
+	srv := httptest.NewServer(a.routes())
+	t.Cleanup(srv.Close)
+	qs := genBank("k", []string{"count", "add", "shape"}, 3)
+	b, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "minutes": 30, "questions": qs})
+	if res, _ := doJSON(t, srv, "POST", "/api/push", string(b), ""); res.StatusCode != 200 {
+		t.Fatalf("推送失败: %d", res.StatusCode)
+	}
+	if res, _ := doJSON(t, srv, "POST", "/api/device/AA:BB:CC:DD:EE:01/lock", "{}", ""); res.StatusCode != 200 {
+		t.Fatalf("锁定失败: %d", res.StatusCode)
+	}
+	return a, srv
+}
+
+func checkQ(t *testing.T, srv *httptest.Server, id, choice string, round int) map[string]interface{} {
+	t.Helper()
+	body, _ := json.Marshal(map[string]interface{}{
+		"mac": "AA:BB:CC:DD:EE:01", "id": id, "choice": choice, "round": round, "ms": 3200,
+	})
+	_, out := doJSON(t, srv, "POST", "/api/quiz/check", string(body), "")
+	return out
+}
+
+func wrongAnswer(q Question) string {
+	for _, o := range q.Options {
+		if o != q.Answer {
+			return o
+		}
+	}
+	return q.Answer
+}
+
+// 首轮答错后，同一题再点（不管点对点错）都必须被拒；
+// 刷新页面重来也绕不过，因为记账在服务端。
+func TestStrictFirstAnswerIsFinal(t *testing.T) {
+	a, srv := strictApp(t)
+	_, quiz := doJSON(t, srv, "GET", "/api/quiz?mac=AA:BB:CC:DD:EE:01", "", "192.168.1.50:5555")
+	if quiz["strict"] != true {
+		t.Fatalf("答题页应标记严格模式: %v", quiz)
+	}
+	qs := quizQuestions(a.state.Devices["AA:BB:CC:DD:EE:01"])
+	q := qs[0]
+
+	if out := checkQ(t, srv, q.ID, wrongAnswer(q), 1); out["ok"] != false || out["final"] != true {
+		t.Fatalf("首轮答错应判错并本轮作废: %v", out)
+	}
+	// 点对也不算：这一题这轮已经用掉了唯一一次机会
+	if out := checkQ(t, srv, q.ID, q.Answer, 1); out["dup"] != true || out["ok"] != false {
+		t.Fatalf("同一题首轮的第二次尝试必须被拒: %v", out)
+	}
+	// 重做轮之前，直接用正确答案重放也算重放（round 2 还未开放）
+	if out := checkQ(t, srv, q.ID, q.Answer, 2); out["dup"] != true {
+		t.Fatalf("重做轮尚未开始就答题应被拒: %v", out)
+	}
+	// 刷新答题页，服务端仍然记着这题已经答过
+	_, quiz2 := doJSON(t, srv, "GET", "/api/quiz?mac=AA:BB:CC:DD:EE:01", "", "192.168.1.50:5555")
+	marks, _ := quiz2["marks"].(map[string]interface{})
+	if marks[q.ID] != float64(markRetry) {
+		t.Fatalf("刷新后应保留答题记录: %v", quiz2["marks"])
+	}
+}
+
+// 只答了一部分就交卷，不给过；首轮错的题进重做轮，重做答对才放行。
+func TestStrictRedoRound(t *testing.T) {
+	a, srv := strictApp(t)
+	qs := quizQuestions(a.state.Devices["AA:BB:CC:DD:EE:01"])
+
+	// 一题都没答就交卷
+	if _, out := doJSON(t, srv, "POST", "/api/quiz/submit", `{"mac":"AA:BB:CC:DD:EE:01","answers":{}}`, ""); out["need"] != "answer" {
+		t.Fatalf("没答完不该放行: %v", out)
+	}
+
+	// 第一题答错，其余答对
+	checkQ(t, srv, qs[0].ID, wrongAnswer(qs[0]), 1)
+	for _, q := range qs[1:] {
+		if out := checkQ(t, srv, q.ID, q.Answer, 1); out["ok"] != true {
+			t.Fatalf("答对却没判对: %v", out)
+		}
+	}
+	// 交卷：应要求重做那一道
+	_, out := doJSON(t, srv, "POST", "/api/quiz/submit", `{"mac":"AA:BB:CC:DD:EE:01","answers":{}}`, "")
+	if out["need"] != "redo" {
+		t.Fatalf("应进错题重做轮: %v", out)
+	}
+	redo, _ := out["redo"].([]interface{})
+	if len(redo) != 1 || redo[0] != qs[0].ID {
+		t.Fatalf("重做题应只有首轮答错的那道: %v", out["redo"])
+	}
+	if a.state.Devices["AA:BB:CC:DD:EE:01"].Blocked != true {
+		t.Fatal("重做轮之前不该解锁")
+	}
+
+	// 重做答对 → 放行
+	if o := checkQ(t, srv, qs[0].ID, qs[0].Answer, 2); o["ok"] != true {
+		t.Fatalf("重做答对应判对: %v", o)
+	}
+	_, out = doJSON(t, srv, "POST", "/api/quiz/submit", `{"mac":"AA:BB:CC:DD:EE:01","answers":{}}`, "")
+	if out["ok"] != true {
+		t.Fatalf("重做后应交卷通过: %v", out)
+	}
+	d := a.state.Devices["AA:BB:CC:DD:EE:01"]
+	if d.Blocked || d.Passed != 1 || d.Round != 2 {
+		t.Fatalf("放行后状态不对: %+v", d)
+	}
+	// 通过一轮后本轮记账要清空，下一轮重新开始
+	if len(d.QuizMarks) != 0 || d.Quiz != nil {
+		t.Fatalf("通过后应清掉本轮记录: %v", d.QuizMarks)
+	}
+}
+
+// 重做也错：放行但记账，并把正确答案交回页面给孩子看。
+func TestStrictRedoMissedStillPasses(t *testing.T) {
+	a, srv := strictApp(t)
+	qs := quizQuestions(a.state.Devices["AA:BB:CC:DD:EE:01"])
+	bad := wrongAnswer(qs[0])
+	checkQ(t, srv, qs[0].ID, bad, 1)
+	for _, q := range qs[1:] {
+		checkQ(t, srv, q.ID, q.Answer, 1)
+	}
+	if _, out := doJSON(t, srv, "POST", "/api/quiz/submit", `{"mac":"AA:BB:CC:DD:EE:01","answers":{}}`, ""); out["need"] != "redo" {
+		t.Fatalf("应进重做轮: %v", out)
+	}
+	out := checkQ(t, srv, qs[0].ID, bad, 2)
+	if out["missed"] != true || out["answer"] != qs[0].Answer {
+		t.Fatalf("重做仍错应给答案和讲解: %v", out)
+	}
+	_, fin := doJSON(t, srv, "POST", "/api/quiz/submit", `{"mac":"AA:BB:CC:DD:EE:01","answers":{}}`, "")
+	if fin["ok"] != true {
+		t.Fatalf("重做也错也要放行（不能把孩子锁死）: %v", fin)
+	}
+	missed, _ := fin["missed"].([]interface{})
+	if len(missed) != 1 {
+		t.Fatalf("应回报没做对的题: %v", fin["missed"])
+	}
+	d := a.state.Devices["AA:BB:CC:DD:EE:01"]
+	if len(d.Mistakes) < 2 {
+		t.Fatalf("两次答错都要记入错题: %d", len(d.Mistakes))
+	}
+	if d.Mistakes[len(d.Mistakes)-1].Attempt != 2 {
+		t.Fatalf("错题应记录是第几次作答: %+v", d.Mistakes[len(d.Mistakes)-1])
+	}
+}
+
+// 老客户端（不发 round）不能被卡死：退回旧行为。
+func TestLegacyClientNotBlocked(t *testing.T) {
+	a, srv := strictApp(t)
+	qs := quizQuestions(a.state.Devices["AA:BB:CC:DD:EE:01"])
+	body, _ := json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "id": qs[0].ID, "choice": wrongAnswer(qs[0])})
+	_, out := doJSON(t, srv, "POST", "/api/quiz/check", string(body), "")
+	if out["ok"] != false || out["final"] == true {
+		t.Fatalf("老客户端答错应还是可重试: %v", out)
+	}
+	body, _ = json.Marshal(map[string]interface{}{"mac": "AA:BB:CC:DD:EE:01", "id": qs[0].ID, "choice": qs[0].Answer})
+	if _, out = doJSON(t, srv, "POST", "/api/quiz/check", string(body), ""); out["ok"] != true {
+		t.Fatalf("老客户端答对要能判对: %v", out)
+	}
+}
+
+// 严格模式开关变化时，半截的答题记录要作废，否则孩子会被旧 mark 卡住。
+func TestStrictToggleResetsMarks(t *testing.T) {
+	a, srv := strictApp(t)
+	qs := quizQuestions(a.state.Devices["AA:BB:CC:DD:EE:01"])
+	checkQ(t, srv, qs[0].ID, wrongAnswer(qs[0]), 1)
+	if len(a.state.Devices["AA:BB:CC:DD:EE:01"].QuizMarks) == 0 {
+		t.Fatal("答错后应有记账")
+	}
+	// 家长把严格模式关掉（真正改变开关才会清账）
+	off := a.cfg
+	off.QuizStrict = false
+	cfg, _ := json.Marshal(off)
+	doJSON(t, srv, "POST", "/api/config", string(cfg), "")
+	if len(a.state.Devices["AA:BB:CC:DD:EE:01"].QuizMarks) != 0 {
+		t.Fatal("切严格开关后应清掉本轮记账")
+	}
+}
+
+// 孩子端页面：读题门、round 上报、重做轮提示都得在，否则服务端约束等于没有 UI。
+func TestKidPageEnforcesReading(t *testing.T) {
+	js, err := webFiles.ReadFile("web/kid.js")
+	if err != nil {
+		t.Fatalf("kid.js 读不到: %v", err)
+	}
+	s := string(js)
+	for _, want := range []string{"GATE_MS", "read-gate", "round, ms", "res.dup", "res.missed", "shuffle(", "onNoVoice"} {
+		if !strings.Contains(s, want) {
+			t.Fatalf("kid.js 缺少 %q（读题门/一次机会不生效）", want)
+		}
+	}
+	html, err := webFiles.ReadFile("web/kid.html")
+	if err != nil {
+		t.Fatalf("kid.html 读不到: %v", err)
+	}
+	for _, want := range []string{".opt[disabled]", ".read-gate", ".teach", ".no-voice"} {
+		if !strings.Contains(string(html), want) {
+			t.Fatalf("kid.html 缺少样式 %q", want)
+		}
+	}
 }

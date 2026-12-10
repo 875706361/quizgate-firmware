@@ -25,6 +25,7 @@
   var spokenText = "";    // 刚念过的句子
   var spokenAt = 0;
   var detectTimer = null;  // 自动播放探测定时器
+  var noVoiceNotified = false; // 已经提示过「这台设备没有语音引擎」
 
   var api = {};
 
@@ -85,6 +86,10 @@
     o.stop(t0 + dur + 0.03);
   }
 
+  function voiceCount() {
+    try { return (window.speechSynthesis.getVoices() || []).length; } catch (e) { return 0; }
+  }
+
   function zhVoice() {
     if (!window.speechSynthesis) return null;
     var vs = [];
@@ -110,6 +115,18 @@
       if (Date.now() - waitStart < 1200) {
         if (queueTimer) clearTimeout(queueTimer);
         queueTimer = setTimeout(function () { speakText(text, done); }, 400);
+        return;
+      }
+      // 等了 1.2 秒仍然一个声音都没有 = 这台设备没装语音合成引擎
+      // （国产平板常见：设置里没有「文字转语音」服务）。这时候再 speak 也是
+      // 静默空转，说「点一下屏幕」只会误导人，直接如实告诉家长。
+      if (voiceCount() === 0) {
+        if (!noVoiceNotified) {
+          noVoiceNotified = true;
+          if (api.onNoVoice) { try { api.onNoVoice(); } catch (e) {} }
+        }
+        pendingParts = [];
+        done && done();
         return;
       }
     } else {
@@ -203,7 +220,11 @@
     } catch (e) {}
     if (window.speechSynthesis && window.speechSynthesis.getVoices) {
       try { window.speechSynthesis.getVoices(); } catch (e) {}
-      window.speechSynthesis.onvoiceschanged = function () { voice = null; zhVoice(); };
+      window.speechSynthesis.onvoiceschanged = function () {
+        voice = null;
+        zhVoice();
+        if (voiceCount() > 0) noVoiceNotified = false;
+      };
     }
   };
   api.set = function (cfg) {
@@ -235,6 +256,8 @@
       queue: queue.slice(0, 3),
       pending: pendingParts.slice(0, 2),
       voices: (window.speechSynthesis ? (window.speechSynthesis.getVoices() || []).length : -1),
+      zh: (window.speechSynthesis ? (window.speechSynthesis.getVoices() || []).filter(function (v) { return /^zh/i.test(v.lang || ""); }).length : -1),
+      noVoice: noVoiceNotified,
       speaking: !!(window.speechSynthesis && window.speechSynthesis.speaking)
     };
   };

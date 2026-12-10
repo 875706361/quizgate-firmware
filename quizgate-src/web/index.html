@@ -300,7 +300,8 @@
         <div class="field">
           <div>
             <label>语音读题</label>
-            <p class="muted small">出题后自动用设备自带的中文语音念一遍题干，识字少的孩子也能自己答题（孩子一点选项就停，不吵）。设备没装中文语音包时不会念，也不会报错。</p>
+            <p class="muted small">出题后自动用设备自带的中文语音念一遍题干，识字少的孩子也能自己答题（孩子一点选项就停，不吵）。设备没装中文语音包时不会念，也不会报错——点「自检」能看出这台设备有没有语音引擎。</p>
+            <p class="muted small" id="voice-check-out"></p>
           </div>
           <div class="env-right">
             <label class="switch">
@@ -308,6 +309,7 @@
               <span></span>
             </label>
             <button class="btn tiny ghost" id="try-speak">试听</button>
+            <button class="btn tiny ghost" id="check-voice">自检</button>
           </div>
         </div>
         <div class="field">
@@ -318,6 +320,18 @@
           <div class="env-right">
             <input class="inp num" type="number" id="set-speak-every" min="0" max="300" step="1" value="12">
             <span class="muted small">秒</span>
+          </div>
+        </div>
+        <div class="field">
+          <div>
+            <label>每题只有一次机会（推荐）</label>
+            <p class="muted small">开启后：每道题第一次点下去就定了，点错这题本轮不能再试，先做后面的；整轮做完会把这轮错的题<b>打乱选项再问一遍</b>，重做仍错的直接给出答案和提示。题目出现后 1.5 秒内选项点不动，孩子得先看题/听完语音。<b>关掉就是旧行为（可以一直点直到点对）</b>。</p>
+          </div>
+          <div class="env-right">
+            <label class="switch">
+              <input type="checkbox" id="set-strict">
+              <span></span>
+            </label>
           </div>
         </div>
       </div>

@@ -242,6 +242,9 @@ function renderDevices() {
             <div class="fact"><span class="k">已用</span><span>${d.minutes > 0 ? `${fmtMin(d.usedSec)} / ${d.minutes} 分钟` : `${fmtMin(d.usedSec)} 分钟 · 试用额度已用完`}</span></div>
             <div class="fact"><span class="k">规则</span><span>${levelName(d.level)} · ${d.minutes > 0 ? `每 ${d.minutes} 分钟` : "连上即答题"}${d.mode === "random" ? `随机 ${d.randCount} 题` : `答 ${d.questions} 题`}</span></div>
             <div class="fact"><span class="k">通过</span><span>${d.passed} 次 · 答对 ${d.correct || 0} · 答错 ${d.wrongTotal || 0} 题</span></div>
+            ${d.quizDone || d.lastQuiz ? `<div class="fact"><span class="k">${d.quizDone ? "本轮" : "上一轮"}</span><span>${d.quizDone
+              ? `一次对 ${d.quizFirst || 0} · 重做补对 ${d.quizRedo || 0}${d.quizMissed ? ` · 没做对 ${d.quizMissed}` : ""}`
+              : `一次对 ${d.lastQuiz.first || 0} · 重做补对 ${d.lastQuiz.redo || 0}${d.lastQuiz.missed ? ` · 没做对 ${d.lastQuiz.missed}` : ""}`}${d.quizRush ? ` · <b class="rush">秒选 ${d.quizRush} 次</b>` : ""}</span></div>` : ""}
           ` : `
             <div class="fact"><span class="k">状态</span><b>自由上网</b></div>
             <div class="fact muted">还没有设置时间规则，点下面的按钮开始管控。</div>
@@ -735,6 +738,7 @@ function fillSettings() {
   $("#set-sound").checked = state.config.sound !== false;
   $("#set-speak").checked = state.config.speak !== false;
   $("#set-speak-every").value = state.config.speakEvery === undefined ? 5 : state.config.speakEvery;
+  $("#set-strict").checked = state.config.quizStrict !== false;
   $("#set-grace").value = state.config.newDeviceGraceMin === undefined ? 5 : state.config.newDeviceGraceMin;
 }
 
@@ -747,6 +751,7 @@ async function saveSettings() {
     sound: $("#set-sound").checked,
     speak: $("#set-speak").checked,
     speakEvery: Math.max(0, Math.min(300, Number($("#set-speak-every").value) || 0)),
+    quizStrict: $("#set-strict").checked,
     autoManage: $("#set-automanage").checked,
     newDeviceGraceMin: Math.max(0, Math.min(120, Number($("#set-grace").value) || 0)),
     portalPort: state.config.portalPort || 8080,
@@ -758,6 +763,42 @@ async function saveSettings() {
     toast("设置已保存");
     await refresh();
   } catch (e) { toast(e.message); }
+}
+
+// 声音自检：家长在设置里点一下，就知道这台设备到底有没有语音引擎。
+// 国产平板常见「装了浏览器但没有 TTS 引擎」，孩子端只会静默，家长以为是功能坏了。
+function voiceSelfCheck() {
+  const out = $("#voice-check-out");
+  if (!out) return;
+  if (!window.speechSynthesis || !window.SpeechSynthesisUtterance) {
+    out.textContent = "✘ 这个浏览器不支持语音合成，孩子端也念不出来。";
+    return;
+  }
+  const vs = speechSynthesis.getVoices() || [];
+  const zh = vs.filter(v => /^zh/i.test(v.lang || ""));
+  const head = `语音引擎 ${vs.length} 个，其中中文 ${zh.length} 个`;
+  if (!vs.length) {
+    out.textContent = `✘ ${head}：这台设备没装语音引擎。到「设置 → 无障碍 → 文字转语音」选一个引擎（Google 语音服务 / 小米语音引擎），装好刷新页面再试。`;
+    return;
+  }
+  if (!zh.length) {
+    out.textContent = `✘ ${head}：没有中文声音，念中文会没声。到「设置 → 无障碍 → 文字转语音」安装中文语音数据。`;
+    return;
+  }
+  out.textContent = `✔ ${head}，正在试念…`;
+  try {
+    const u = new SpeechSynthesisUtterance("小朋友你好，现在开始做题目啦");
+    u.lang = "zh-CN";
+    u.voice = zh[0];
+    u.volume = 1;
+    u.onerror = e => { out.textContent = `✘ 试念失败：${e.error || "引擎报错"}`; };
+    speechSynthesis.speak(u);
+    setTimeout(() => {
+      if (speechSynthesis.speaking) out.textContent = `✔ ${head}，引擎正在念——听不到就是设备音量/媒体输出被静音了。`;
+    }, 1200);
+  } catch (e) {
+    out.textContent = `✘ 试念失败：${e.message}`;
+  }
 }
 
 /* ---------------- 运行日志 ---------------- */
@@ -909,6 +950,7 @@ function bind() {
       QGSound.right();
       setTimeout(() => QGSound.done(), 380);
     });
+    $("#check-voice").addEventListener("click", voiceSelfCheck);
     $("#try-speak").addEventListener("click", () => {
       const on = $("#set-speak").checked;
       QGSound.set({ sound: false, speak: on });

@@ -154,6 +154,7 @@ input{font:inherit}
 .fact{display:flex;align-items:center;gap:7px;font-size:12.8px;color:var(--ink-2)}
 .fact .k{color:var(--muted);min-width:56px}
 .fact b{font-weight:600}
+.fact .rush{color:#dc2626}
 .bar-track{height:6px;background:#eef1f8;border-radius:999px;overflow:hidden}
 .bar-fill{height:100%;border-radius:999px;background:linear-gradient(90deg,#6d5ef0,#9b8cff);transition:width .5s}
 .device.locked .bar-fill{background:linear-gradient(90deg,#fb7185,#f43f5e)}
